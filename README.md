@@ -303,6 +303,8 @@ bot is forgotten).
 
 ## Limits
 
+- A tool call answers after 210 seconds at most, because the Claude desktop app drops a call after 4
+  minutes. The answer says it timed out; the work may still be running, so check before calling again.
 - Windows only, and one game version at a time (Be.D.D.'s).
 - Bots have no screen (no forms, HUD), no player properties, and their entity taps may not raise
   `playerInteractWithEntity`. They cover server logic, not what a second player sees.

@@ -27,6 +27,7 @@ import { installSkinMod, writeSkin } from './skin.mjs';
 import { cameraPath, followPath, mouseSteps } from './camera.mjs';
 import { sequenceReport, checkExpect } from './sequence-report.mjs';
 import { createDebugger } from './debugger.mjs';
+import { limitCall, progress } from './limit.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const expandEnv = (s) => (typeof s === 'string' ? s.replace(/%([^%]+)%/g, (_, k) => process.env[k] ?? `%${k}%`) : s);
@@ -1358,7 +1359,7 @@ async function useProject(p) {
 }
 // Other live sessions on the same project folder: they share its packs, so a build here changes theirs.
 const sharingSessions = () => sessions().filter((x) => x.pid !== ME && x.project && samePath(x.project, SOURCE_DIR));
-const reg = (name, description, shape, fn) => mcp.tool(name, description, PROJECT_TOOLS.has(name) ? { ...shape, ...projectArg } : shape, async (args) => {
+const reg = (name, description, shape, fn) => mcp.tool(name, description, PROJECT_TOOLS.has(name) ? { ...shape, ...projectArg } : shape, (args) => limitCall(name, async () => {
   Object.assign(me, { lastSeen: Date.now(), lastTool: name }); saveMe();
   let switched = null;
   if (args?.project) { try { switched = await useProject(args.project); } catch (e) { return fail(e); } }
@@ -1371,7 +1372,7 @@ const reg = (name, description, shape, fn) => mcp.tool(name, description, PROJEC
     if (slotNote && r?.content) { r.content.unshift({ type: 'text', text: slotNote }); slotNote = null; }
     return r;
   } catch (e) { return fail(e); }
-});
+}));
 const num = z.number();
 // Only in a project with variants (config server.variants): which one this session tests.
 const variantArg = VARIANTS ? {
@@ -1655,7 +1656,7 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
   setVariant(v);
   const steps = [];
   const t0 = Date.now();
-  const stamp = (x) => steps.push(`${((Date.now() - t0) / 1000).toFixed(1)}s ${x}`);
+  const stamp = (x) => { progress(x); steps.push(`${((Date.now() - t0) / 1000).toFixed(1)}s ${x}`); };
   const startServer = async () => {
     const st = await serverStart(); stamp(`server ${st.alreadyRunning ? 'kept running' : 'started'}${st.created ? ` (${st.created})` : ''}${st.errors?.length ? ` with ${st.errors.length} error lines` : ''}`);
     if (st.errors?.length) steps.push(...st.errors.map((e) => `   ! ${e}`));
