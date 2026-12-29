@@ -2201,20 +2201,22 @@ reg('gamepad', 'Press buttons, move sticks and pull triggers on a virtual Xbox 3
 
 
 // Bedrock keeps the chat open after sending: close it so the game takes input again.
-// ESC does nothing while its text box has focus; its exit button ("Salir"/"Atrás"/"Back") does.
-// One click can be missed, so look again and retry. Returns false when the chat is still open.
+// With its text box focused, the first ESC only takes the focus away and a second one closes the chat.
+// Clicks on the exit button ("Salir"/"Atrás"/"Back") are sometimes missed, so try it once and then use ESC.
+// Returns false when the chat is still open.
 async function chatOpen() {
   return /chat_screen/.test((await worldState()).topScreen ?? '');
 }
 async function closeChat() {
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
       if (!(await chatOpen())) return true;
       const view = (await call('ui', { timeoutMs: 1500 })).view ?? '';
       // Only act on a chat that is really in front: a stray ESC would open the pause menu.
       if (/screen chat_screen/.test(view)) {
-        const m = view.match(/button "(Salir|Atrás|Back|Exit|Close|Cerrar)" \[(e\d+)\]/);
-        if (m) await call('ui', { action: 'click', ref: m[2] });
+        // Be.D.D. does not always give the role right ("text_input back_button"), so match the control name too.
+        const m = attempt === 0 && view.match(/(?:\bback_button|button "(?:Salir|Atrás|Back|Exit|Close|Cerrar)") \[(e\d+)\]/);
+        if (m) await call('ui', { action: 'click', ref: m[1] });
         else await call('key', { key: 'ESC' });
       }
     } catch {}
@@ -2396,7 +2398,7 @@ async function clearScreen(close) {
   if (!close) throw new Error(`a screen is open (${w.topScreen}): close it first (key ESC, or ui_read + ui_click), or pass closeScreens`);
   // ESC does not close the chat while its text box has focus.
   if (/chat_screen/.test(w.topScreen ?? '')) {
-    if (!(await closeChat())) throw new Error('the chat is still open after 3 tries to close it');
+    if (!(await closeChat())) throw new Error('the chat is still open after 4 tries to close it');
   } else { await call('key', { key: 'ESC' }); await sleep(400); }
   return w.topScreen;
 }
@@ -2536,7 +2538,11 @@ async function runStep(st) {
     case 'ui_click': return call('ui', { action: 'click', ref: v });
     case 'key': return call('key', typeof v === 'string' ? { key: v } : v);
     case 'command': return { output: await serverCommand(v, { waitMs: st.waitMs ?? 1500 }) };
-    case 'chat': { await clearScreen(seqCloseScreens); await sendChat(v); return { said: v }; }
+    case 'chat': {
+      await clearScreen(seqCloseScreens);
+      if (!(await sendChat(v))) throw new Error('sent, but the chat is still open');
+      return { said: v };
+    }
     case 'bot': return botCall(v, v.op === 'move' && v.wait ? (v.timeoutSec ?? 20) * 1000 + 5000 : 15000);
     case 'hotbar': return selectSlot(v);
     case 'jump': return call('input', { jump: true, ttlMs: 200 });
