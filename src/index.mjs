@@ -2202,7 +2202,6 @@ reg('gamepad', 'Press buttons, move sticks and pull triggers on a virtual Xbox 3
 
 // Bedrock keeps the chat open after sending: close it so the game takes input again.
 // With its text box focused, the first ESC only takes the focus away and a second one closes the chat.
-// Clicks on the exit button ("Salir"/"Atrás"/"Back") are sometimes missed, so try it once and then use ESC.
 // Returns false when the chat is still open.
 async function chatOpen() {
   return /chat_screen/.test((await worldState()).topScreen ?? '');
@@ -2213,12 +2212,7 @@ async function closeChat() {
       if (!(await chatOpen())) return true;
       const view = (await call('ui', { timeoutMs: 1500 })).view ?? '';
       // Only act on a chat that is really in front: a stray ESC would open the pause menu.
-      if (/screen chat_screen/.test(view)) {
-        // Be.D.D. does not always give the role right ("text_input back_button"), so match the control name too.
-        const m = attempt === 0 && view.match(/(?:\bback_button|button "(?:Salir|Atrás|Back|Exit|Close|Cerrar)") \[(e\d+)\]/);
-        if (m) await call('ui', { action: 'click', ref: m[1] });
-        else await call('key', { key: 'ESC' });
-      }
+      if (/screen chat_screen/.test(view)) await call('key', { key: 'ESC' });
     } catch {}
     await sleep(400);
   }
