@@ -483,6 +483,8 @@ function applyProject(dir) {
   try { next = loadConfig(); } catch (e) { PROJECT_DIR = prev; loadConfig(); throw new Error(`project ${d}: ${e.message}`); }
   takeProjectConfig(next);
   me.project = SOURCE_DIR; PROJECT_SET = true; saveMe();
+  // Only named in the error of a later restart, never reused silently: another chat may work on another project.
+  try { writeJson(join(STATE, 'last-project.json'), { project: SOURCE_DIR }); } catch (e) { log('state:', e.message); }
   return `project switched to ${SOURCE_DIR} (config: ${CONFIG_SOURCES.at(-1) ?? 'found by looking'})`;
 }
 // The project part of a fresh config (the machine part stays as the MCP started with it).
@@ -652,7 +654,9 @@ function syncLevel(s, { replace = false, fresh = false, userUp = [] } = {}) {
   if (SOURCE_DIR === s.dir) return notes.join('; ') || null;
   // config/ (script module permissions and variables): always the project's.
   const cfgSrc = join(SOURCE_DIR, 'config');
-  if (existsSync(cfgSrc)) cpSync(cfgSrc, join(s.dir, 'config'), { recursive: true, force: true });
+  if (existsSync(cfgSrc)) {
+    try { cpSync(cfgSrc, join(s.dir, 'config'), { recursive: true, force: true }); } catch (e) { throw new Error(`could not copy ${cfgSrc} to the test server: ${e.message}`); }
+  }
   // Then the variant's files over it (JSON merged into the project's), only in this server's copy.
   if (vr) {
     for (const [rel, val] of Object.entries(vr.config ?? {})) {
@@ -1357,6 +1361,14 @@ async function useProject(p) {
   await serverStop();
   return `${note}; this session's server was stopped (it served the previous project)`;
 }
+// The desktop app starts MCP servers in C:\Windows\System32. With no project named anywhere, that
+// folder would count as the project, and server_start would copy the Windows registry's "config".
+const NEEDS_PROJECT = new Set(['build_packs', 'dev_cycle', 'server_start', 'server_restart', 'world_import', 'pack_sync']);
+function noProject() {
+  if (PROJECT_SET || !inside(SOURCE_DIR, process.env.SystemRoot || 'C:\\Windows')) return null;
+  const last = readJson(join(STATE, 'last-project.json'))?.project;
+  return `bedmcp does not know which project to use: none was passed since it started, and it started in ${SOURCE_DIR}. Pass project:"<folder>"${last ? ` (last used: ${last})` : ''}.`;
+}
 // Other live sessions on the same project folder: they share its packs, so a build here changes theirs.
 const sharingSessions = () => sessions().filter((x) => x.pid !== ME && x.project && samePath(x.project, SOURCE_DIR));
 const reg = (name, description, shape, fn) => mcp.tool(name, description, PROJECT_TOOLS.has(name) ? { ...shape, ...projectArg } : shape, (args) => limitCall(name, async () => {
@@ -1365,6 +1377,8 @@ const reg = (name, description, shape, fn) => mcp.tool(name, description, PROJEC
   if (args?.project) { try { switched = await useProject(args.project); } catch (e) { return fail(e); } }
   // Edits to bedmcp.json made after the chat started apply to the next build and server start.
   if (!switched && RELOAD_CONFIG.has(name) && !CONFIG_ERROR) switched = reloadProjectConfig();
+  const lost = NEEDS_PROJECT.has(name) && !CONFIG_ERROR && noProject();
+  if (lost) return fail(lost);
   if (CONFIG_ERROR && name !== 'setup_check') return fail(`bedmcp config error: ${CONFIG_ERROR}. Fix it, then reconnect the MCP (setup_check shows what bedmcp sees).`);
   try {
     const r = await fn(args ?? {});
@@ -1411,6 +1425,8 @@ async function setupCheck() {
   const tpl = existsSync(join(TEMPLATE_DIR, 'server.properties'));
   add(true, 'test server', tpl ? `${BASE_NAME} at ${TEMPLATE_DIR} (slot ${BASE_SLOT}, port ${BASE_PORT})` : `${BASE_NAME} not made yet: the first server_start or dev_cycle runs "BeDD.exe server init ${BASE_NAME}" (downloads BDS + LeviLamina, several minutes)`);
   const main = mainWorktree(SOURCE_DIR);
+  const lost = noProject();
+  if (lost) add(false, 'project', lost, 'pass project:"<folder>"');
   add(true, 'project folder', `${SOURCE_DIR} (${PROJECT_SET ? 'set with the project param' : `from ${PROJECT_DIR_FROM}, read once when bedmcp started`})${main ? `; a git worktree of ${main}: its own packs and builds, separate from the main folder's` : ''}. Working in another folder now (a worktree, a moved session)? Pass project:"<folder>" to dev_cycle / build_packs / setup_check.`);
   const roots = await clientRoots();
   if (roots.length && !roots.some((r) => inside(r, SOURCE_DIR) || inside(SOURCE_DIR, r))) add(false, 'session folder', `the session works in ${roots.join(', ')}, but bedmcp tests ${SOURCE_DIR}`, `pass project:"${roots[0]}" (or the folder you mean) to switch`);
@@ -2338,8 +2354,28 @@ async function myEye() {
 }
 // A target is [x, y, z] or a bot-pack target ("@client" is not useful here: a player/bot name,
 // an entity id, or a type like "minecraft:zombie", the nearest to this session's player).
+// Without the bot pack (no Beta APIs in the world, or bots off), the server's own "querytarget"
+// finds the target. It gives a player's eyes but another entity's feet: aim about a block above those.
+async function locateByCommand(t) {
+  const from = await target(me.player ?? undefined);
+  const query = async (selector) => {
+    const out = await serverCommand(`execute as ${from} at @s run querytarget ${selector}`, { waitMs: 2500 });
+    const start = out.indexOf('[', out.indexOf('Target data'));
+    return out.includes('Target data') ? JSON.parse(out.slice(start, out.lastIndexOf(']') + 1)) : [];
+  };
+  const isId = /^-?\d+$/.test(t), isType = t.includes(':');
+  if (t === '@client' || /["\r\n]/.test(t)) throw new Error(`cannot locate "${t}" without the bot pack: give a player name, an entity id, a type or [x, y, z]`);
+  const selector = isId ? '@e' : !isType ? `@a[name="${t}"]` : t === 'minecraft:player' ? '@a[c=1,rm=0.1,r=64]' : `@e[type=${t},c=1,r=64]`;
+  const hit = (await query(selector)).find((e) => !isId || String(e.uniqueId) === t);
+  if (!hit) throw new Error(`no ${isId ? `entity with id ${t}` : isType ? `${t} within 64 blocks` : `player "${t}"`}`);
+  const isPlayer = !isType && !isId ? true : t === 'minecraft:player' || (isId && (await query('@a')).some((p) => String(p.uniqueId) === t));
+  const p = hit.position;
+  const at = { x: p.x, y: isPlayer ? p.y - EYE : p.y, z: p.z };
+  return { at, eye: { ...at, y: at.y + (isPlayer ? EYE : 1) }, who: { type: isType ? t : isPlayer ? 'minecraft:player' : undefined, id: String(hit.uniqueId), name: isType || isId ? undefined : t } };
+}
 async function locate(t) {
   if (Array.isArray(t) || (t && typeof t === 'object')) { const v = toVec(t); return { at: v, eye: { ...v, y: v.y + 0.5 } }; }
+  if (cfg.bots === false || botPackError((await srv()).dir)) return locateByCommand(String(t));
   const r = await botCall({ op: 'locate', target: t, from: me.player ?? undefined }, 6000);
   return { at: r.at, eye: r.eye, who: { type: r.type, id: r.id, name: r.name } };
 }
