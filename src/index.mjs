@@ -12,7 +12,7 @@
 // stdout is the MCP channel: never print to it. Diagnostics go to stderr.
 
 import { execFile } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync, readdirSync, cpSync, mkdirSync, renameSync, statSync, symlinkSync, lstatSync, readlinkSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, cpSync, mkdirSync, renameSync, statSync, symlinkSync, lstatSync, readlinkSync, unlinkSync } from 'node:fs';
 import { safeRm, protectPaths } from './safefs.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -806,6 +806,17 @@ async function entityDetails(selector, player) {
   return `no details. ${sent}\nIf the selector matches something, the inspect pack is not loaded: restart the server (server_restart).`;
 }
 
+// Read-only: blocks and container contents in a box, through the inspect pack.
+async function readBlocks({ from, to, type, dimension } = {}) {
+  if (!from) throw new Error('blocks needs from: [x, y, z] (and to, for a box)');
+  const s = await srv();
+  const nonce = Math.random().toString(36).slice(2, 10);
+  const start = readLog(s.dir).length;
+  const sent = await serverCommand(`scriptevent bedmcp:blocks ${nonce} ${dimension ?? 'overworld'} ${[...from, ...(to ?? from)].map(Math.floor).join(' ')} ${type ?? ''}`, { waitMs: 2500 });
+  await sleep(500);
+  const row = readLog(s.dir).slice(start).map((l) => l.line.split(`bedmcp-blocks ${nonce} `)[1]).find(Boolean);
+  return row ?? `no answer. ${sent}\nThe inspect pack may be old or not loaded: restart the server (server_restart).`;
+}
 const pidAlive = async (pid) => (await run('tasklist', ['/FI', `PID eq ${pid}`, '/NH'])).stdout.includes(String(pid));
 
 // Only ever the "stop" command: killing BDS mid-write corrupts the LevelDB world. (BeDD.exe
@@ -2214,6 +2225,18 @@ reg('client_chat', 'Send a chat line or a /command FROM THE CLIENT (as the playe
   await sendChat(message);
   return text('sent (chat closed again)');
 });
+// The chat screen keeps the lines that have already faded from the HUD.
+async function readChat(close) {
+  await clearScreen(close);
+  await call('key', { key: 'T' });
+  await sleep(500);
+  try { return (await call('ui', {})).view; } finally { await closeChat(); }
+}
+reg('chat_read', 'Read the chat history, including lines that already faded from the screen: opens the chat, reads it, closes it. Needs no screen open.', {}, async () => text(await readChat(false)));
+reg('close_screen', 'Close whatever form, menu or chat is in front. Does nothing on the normal game view (a blind ESC would open the pause menu).', {}, async () => text({ closed: (await clearScreen(true)) ?? 'nothing was open' }));
+reg('blocks', 'Read blocks and container contents on this session\'s server without changing anything. A box from-to of at most 32768 blocks: returns counts per block type, containers with their items, and with "type" (part of a block id, e.g. "chest") the positions of matching blocks. Only loaded chunks can be read.', {
+  from: z.array(z.number()).length(3), to: z.array(z.number()).length(3).optional(), type: z.string().optional(), dimension: z.enum(['overworld', 'nether', 'the_end']).optional(),
+}, async (a) => text(await readBlocks(a)));
 reg('release_input', 'Release every held key/button and stop movement.', {}, async () => text(await call('release')));
 
 // --- inspecting
@@ -2482,7 +2505,7 @@ reg('profiler', 'Script CPU profiler of this session\'s test server ("script pro
 // A list of steps run in order by bedmcp, without a round trip per step. Each step is an object with
 // one action key. The world journal runs meanwhile; each step's result lists what happened.
 let seqCloseScreens = false;
-const STEP_KEYS = ['walk_to', 'look_at', 'look', 'attack', 'use', 'wait', 'screenshot', 'ui_read', 'ui_click', 'key', 'command', 'chat', 'bot', 'hotbar', 'jump', 'move', 'tps', 'events'];
+const STEP_KEYS = ['walk_to', 'look_at', 'look', 'attack', 'use', 'wait', 'screenshot', 'ui_read', 'ui_click', 'key', 'command', 'chat', 'bot', 'hotbar', 'jump', 'move', 'tps', 'events', 'close_screen', 'chat_read', 'blocks'];
 async function runStep(st) {
   const key = STEP_KEYS.find((k) => st[k] !== undefined);
   if (!key) throw new Error(`a step needs one of: ${STEP_KEYS.join(', ')}`);
@@ -2504,6 +2527,9 @@ async function runStep(st) {
     case 'hotbar': return selectSlot(v);
     case 'jump': return call('input', { jump: true, ttlMs: 200 });
     case 'move': { const r = await call('input', { move: { x: v.x ?? 0, z: v.z ?? 0 }, jump: v.jump, sprint: v.sprint, sneak: v.sneak, ttlMs: v.ms ?? 1000 }); await sleep((v.ms ?? 1000) + 100); return r; }
+    case 'close_screen': return { closed: (await clearScreen(true)) ?? 'nothing was open' };
+    case 'chat_read': return { view: await readChat(seqCloseScreens) };
+    case 'blocks': return { output: await readBlocks(v) };
     case 'tps': return botCall({ op: 'tps', seconds: typeof v === 'number' ? v : 5 }, 6000);
     case 'events': return { events: (await eventsRead({ filter: typeof v === 'string' ? v : undefined })).events.length };
   }
@@ -2529,6 +2555,10 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
   if (a.record) beforeRecord = await readyToRecord(g);
   if (a.record) await recorder.start({ name: a.name ?? 'sequence', seconds: 600, format: a.record === 'gif' ? 'gif' : 'mp4' });
   const results = [], shots = [];
+  const runFile = join(s.dir, 'logs', 'bedmcp-sequence.jsonl');
+  const keep = (line) => { try { appendFileSync(runFile, `${JSON.stringify(line)}\n`); } catch (e) { log('sequence file:', e.message); } };
+  try { mkdirSync(join(s.dir, 'logs'), { recursive: true }); writeFileSync(runFile, ''); } catch (e) { log('sequence file:', e.message); }
+  keep({ started: new Date().toISOString(), steps: a.steps.length });
   let failed = null;
   const t0 = Date.now();
   for (let i = 0; i < a.steps.length; i++) {
@@ -2556,7 +2586,9 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
         if (pos.length) row.tracked = pos.slice(-5).map(compactEvent);
       } catch (e) { row.events = { error: e.message }; }
     }
+    if (st.command !== undefined && /^success=false/.test(out?.output ?? '')) row.noEffect = true;
     results.push(row);
+    keep(row);
     if (!ok && !a.continueOnError) { failed = i + 1; break; }
   }
   let video = null;
@@ -2570,7 +2602,14 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
   const full = { summary, results };
   const content = [{ type: 'text', text: a.detail ? JSON.stringify(full, null, 1) : sequenceReport(full, STEP_KEYS, a) }];
   for (const sh of shots) content.push({ type: 'text', text: `screenshot: ${sh.label}` }, sh.img);
+  keep({ finished: new Date().toISOString() });
   return { content };
+});
+reg('sequence_last', 'The steps of the last sequence on this server that have finished, one JSON line each, also when that call was interrupted. No "finished" line at the end means it stopped early or is still running.', {}, async () => {
+  const s = await srv();
+  let saved = '';
+  try { saved = readFileSync(join(s.dir, 'logs', 'bedmcp-sequence.jsonl'), 'utf8'); } catch { /* none yet */ }
+  return text(saved.trim() || 'no sequence has been saved on this server');
 });
 
 // --- script debugger (src/debugger.mjs): breakpoints, stack, variables, eval, live stats

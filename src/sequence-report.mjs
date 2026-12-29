@@ -11,6 +11,8 @@ function outcome(key, r) {
     if (m) return cap(`${m[1] === 'true' ? '' : 'no success: '}${one(m[3])}`, 600);
     return cap(one(r.output ?? ''), 600);
   }
+  if (key === 'chat_read') return `\n${r.view}`;
+  if (key === 'blocks') return cap(String(r.output), 1500);
   if (key === 'ui_read') return typeof r.view === 'string' ? `\n${r.view}` : json(r.view);
   if (['wait', 'screenshot', 'chat', 'key', 'hotbar', 'jump', 'use', 'look'].includes(key)) return '';
   return cap(json(r), 300);
@@ -20,6 +22,7 @@ export function sequenceReport({ summary, results }, keys, { eventsPerStep } = {
   const passed = results.filter((r) => r.ok).length;
   const lines = [[
     `${passed}/${summary.steps} steps ok`,
+    results.some((r) => r.noEffect) ? `${results.filter((r) => r.noEffect).length} with no effect (NOOP)` : null,
     summary.failedAt ? `stopped at step ${summary.failedAt}` : null,
     `${summary.seconds} s`,
     summary.perf?.tps ? `tps ${summary.perf.tps}` : null,
@@ -31,7 +34,7 @@ export function sequenceReport({ summary, results }, keys, { eventsPerStep } = {
     const key = keys.find((k) => row.do[k] !== undefined) ?? '?';
     const arg = row.do[key] === true ? '' : ` ${typeof row.do[key] === 'string' ? row.do[key] : json(row.do[key])}`;
     const out = outcome(key, row.result);
-    let line = `${row.step} ${row.ok ? 'ok' : 'FAIL'} ${key}${arg}${out ? ` -> ${out}` : ''}`;
+    let line = `${row.step} ${row.ok ? (row.noEffect ? 'NOOP' : 'ok') : 'FAIL'} ${key}${arg}${out ? ` -> ${out}` : ''}`;
     const counts = Object.entries(row.events?.counts ?? {}).filter(([k]) => k !== 'perf' && k !== 'pos');
     if (counts.length) line += ` [${counts.map(([k, n]) => `${k} ${n}`).join(', ')}]`;
     if (row.tps !== undefined && row.tps < 19) line += ` [tps ${row.tps}]`;

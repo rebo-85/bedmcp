@@ -1,5 +1,5 @@
 // "execute as @e[...] run scriptevent bedmcp:inspect <nonce>" prints one line of details per entity.
-import { system } from '@minecraft/server';
+import { system, world } from '@minecraft/server';
 
 const round = (n) => Math.round(n * 100) / 100;
 
@@ -22,6 +22,41 @@ function details(e) {
   if (props.length) out.dynamic = Object.fromEntries(props.slice(0, 20).map((k) => [k, e.getDynamicProperty(k)]));
   return out;
 }
+
+function blocks(dimension, box, type) {
+  const [ax, ay, az, bx, by, bz] = box;
+  const lo = [Math.min(ax, bx), Math.min(ay, by), Math.min(az, bz)];
+  const hi = [Math.max(ax, bx), Math.max(ay, by), Math.max(az, bz)];
+  const volume = lo.reduce((n, v, i) => n * (hi[i] - v + 1), 1);
+  if (!(volume <= 32768)) return { error: 'the box must hold at most 32768 blocks' };
+  const out = { counts: {}, containers: [], matches: [], unloaded: 0 };
+  const where = world.getDimension(dimension);
+  for (let x = lo[0]; x <= hi[0]; x++) for (let y = lo[1]; y <= hi[1]; y++) for (let z = lo[2]; z <= hi[2]; z++) {
+    let block;
+    try { block = where.getBlock({ x, y, z }); } catch { /* outside the world */ }
+    if (!block) { out.unloaded++; continue; }
+    const id = block.typeId;
+    out.counts[id] = (out.counts[id] ?? 0) + 1;
+    if (type && id.includes(type) && out.matches.length < 100) out.matches.push([x, y, z, id]);
+    const container = block.getComponent('minecraft:inventory')?.container;
+    if (!container || out.containers.length >= 20) continue;
+    const items = [];
+    for (let slot = 0; slot < container.size; slot++) {
+      const item = container.getItem(slot);
+      if (item) items.push([slot, item.typeId, item.amount, ...(item.nameTag ? [item.nameTag] : [])]);
+    }
+    out.containers.push({ pos: [x, y, z], type: id, items });
+  }
+  return out;
+}
+
+system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => {
+  if (id !== 'bedmcp:blocks') return;
+  const [nonce, dimension, ...rest] = message.split(' ');
+  let data;
+  try { data = blocks(dimension, rest.slice(0, 6).map(Number), rest[6]); } catch (error) { data = { error: String(error) }; }
+  console.warn(`bedmcp-blocks ${nonce} ${JSON.stringify(data)}`);
+}, { namespaces: ['bedmcp'] });
 
 system.afterEvents.scriptEventReceive.subscribe(({ id, message, sourceEntity }) => {
   if (id !== 'bedmcp:inspect' || !sourceEntity?.isValid) return;

@@ -327,3 +327,11 @@ nlohmann/json and EnTT (MIT): see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.m
 
 Built on [Be.D.D.](https://github.com/LiteLDev/BeDD), [LeviLamina](https://github.com/LiteLDev/LeviLamina)
 and [LeviLauncher](https://github.com/LiteLDev/LeviLauncher) by LiteLDev. Not affiliated with Mojang or Microsoft.
+
+## Test feedback helpers
+
+- `close_screen` (tool and sequence step) closes a form, menu or chat, and does nothing on the normal game view.
+- `chat_read` (tool and step) opens the chat, reads its history (lines that already faded too) and closes it. It is on request, not automatic per step.
+- `sequence_last` returns the finished steps of the last sequence, also when that call was interrupted.
+- `blocks` (tool and step) reads block counts, matching positions and container items in a box without changing anything. The chunks must be loaded.
+- A `command` step that reports `success=false` is shown as `NOOP`. It does not fail the sequence.
