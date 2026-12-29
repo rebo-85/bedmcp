@@ -2202,16 +2202,25 @@ reg('gamepad', 'Press buttons, move sticks and pull triggers on a virtual Xbox 3
 
 // Bedrock keeps the chat open after sending: close it so the game takes input again.
 // ESC does nothing while its text box has focus; its exit button ("Salir"/"Atrás"/"Back") does.
+// One click can be missed, so look again and retry. Returns false when the chat is still open.
+async function chatOpen() {
+  return /chat_screen/.test((await worldState()).topScreen ?? '');
+}
 async function closeChat() {
-  try {
-    const view = (await call('ui', { timeoutMs: 1500 })).view ?? '';
-    if (/screen chat_screen/.test(view)) {
-      const m = view.match(/button "(Salir|Atrás|Back|Exit|Close|Cerrar)" \[(e\d+)\]/);
-      if (m) await call('ui', { action: 'click', ref: m[2] });
-      else await call('key', { key: 'ESC' });
-      await sleep(300);
-    }
-  } catch {}
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (!(await chatOpen())) return true;
+      const view = (await call('ui', { timeoutMs: 1500 })).view ?? '';
+      // Only act on a chat that is really in front: a stray ESC would open the pause menu.
+      if (/screen chat_screen/.test(view)) {
+        const m = view.match(/button "(Salir|Atrás|Back|Exit|Close|Cerrar)" \[(e\d+)\]/);
+        if (m) await call('ui', { action: 'click', ref: m[2] });
+        else await call('key', { key: 'ESC' });
+      }
+    } catch {}
+    await sleep(400);
+  }
+  try { return !(await chatOpen()); } catch { return false; }
 }
 async function sendChat(message) {
   await call('key', { key: 'T' });
@@ -2220,18 +2229,21 @@ async function sendChat(message) {
   await sleep(150);
   await call('key', { key: 'ENTER' });
   await sleep(500);
-  await closeChat();
+  return closeChat();
 }
 reg('client_chat', 'Send a chat line or a /command FROM THE CLIENT (as the player, with the player\'s permissions) by opening chat and typing. Use server_command when you want output.', { message: z.string() }, async ({ message }) => {
-  await sendChat(message);
-  return text('sent (chat closed again)');
+  const closed = await sendChat(message);
+  return text(closed ? 'sent (chat closed again)' : 'sent, but the chat is still open: call close_screen');
 });
 // The chat screen keeps the lines that have already faded from the HUD.
 async function readChat(close) {
   await clearScreen(close);
   await call('key', { key: 'T' });
   await sleep(500);
-  try { return (await call('ui', {})).view; } finally { await closeChat(); }
+  let view;
+  let closed;
+  try { view = (await call('ui', {})).view; } finally { closed = await closeChat(); }
+  return closed ? view : `${view}\nThe chat is still open: call close_screen.`;
 }
 reg('chat_read', 'Read the chat history, including lines that already faded from the screen: opens the chat, reads it, closes it. Needs no screen open.', {}, async () => text(await readChat(false)));
 reg('close_screen', 'Close whatever form, menu or chat is in front. Does nothing on the normal game view (a blind ESC would open the pause menu).', {}, async () => text({ closed: (await clearScreen(true)) ?? 'nothing was open' }));
@@ -2383,8 +2395,9 @@ async function clearScreen(close) {
   if (!(w.showingMenu || (w.topScreen && !/hud_screen/.test(w.topScreen)))) return null;
   if (!close) throw new Error(`a screen is open (${w.topScreen}): close it first (key ESC, or ui_read + ui_click), or pass closeScreens`);
   // ESC does not close the chat while its text box has focus.
-  if (/chat_screen/.test(w.topScreen ?? '')) await closeChat();
-  else { await call('key', { key: 'ESC' }); await sleep(400); }
+  if (/chat_screen/.test(w.topScreen ?? '')) {
+    if (!(await closeChat())) throw new Error('the chat is still open after 3 tries to close it');
+  } else { await call('key', { key: 'ESC' }); await sleep(400); }
   return w.topScreen;
 }
 async function clientAttack(t, count = 1, gapMs = 450, close = false) {
