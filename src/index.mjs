@@ -733,6 +733,12 @@ async function strayServers(dir) {
   return r.stdout.split(/\r?\n/).map((l) => l.trim().split('|')).filter(([pid, path]) => pid && path && dirname(path).toLowerCase() === d).map(([pid]) => pid);
 }
 
+// The bot pack cannot load in a world without Beta APIs. That is expected, not a server error:
+// botPackError says it where the bots are needed.
+const expectedError = (line) => /Plugin \[bedmcp bots\b.*Beta APIs experiment is not enabled/i.test(line);
+// The client that last joined this session's server (pid): see dev_cycle.
+let joinedPid = null;
+
 // Started by Be.D.D. ("server start"): a hidden BeDD.exe owns its console, so the server outlives
 // the MCP; it is reached through its WebSocket (command op) and its log file.
 async function serverStart({ timeoutMs = 180000 } = {}) {
@@ -760,7 +766,7 @@ async function serverStart({ timeoutMs = 180000 } = {}) {
     const end = Date.now() + 60000;
     let lines = readLog(s.dir);
     while (!lines.some((l) => SERVER_READY.test(l.line)) && Date.now() < end) { await sleep(500); lines = readLog(s.dir); }
-    const errors = lines.map((l) => l.line).filter((l) => /ERROR|\[Scripting\].*(error|Error)|Exception/.test(l));
+    const errors = lines.map((l) => l.line).filter((l) => /ERROR|\[Scripting\].*(error|Error)|Exception/.test(l) && !expectedError(l));
     return { server: s.name, pid: info.pid, port: s.port, ready: lines.some((l) => SERVER_READY.test(l.line)), dir: s.dir, world: levelName(s.dir), created, synced: [synced, packsOn].filter(Boolean).join('; ') || null, backup, errors: errors.slice(-40) };
   });
 }
@@ -1297,6 +1303,7 @@ async function joinServer({ host, port, timeoutMs = 120000 } = {}) {
     for (let i = 0; i < 20 && !fresh.length; i++) { const now = await onlinePlayers(); fresh = now.filter((n) => !before.has(n)); if (!fresh.length) await sleep(500); }
     if (fresh.length === 1) { me.player = fresh[0]; saveMe(); }
   }
+  if (own) joinedPid = (await findGame())?.pid ?? null;
   return { ...result, server: own ? me.server : `${host}:${port}`, acceptedPackDownload: accepted > 0, player: me.player };
 }
 
@@ -1696,6 +1703,9 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
     // A running client that saw the server restart cannot use that connection: restart it too.
     if (restartServer) restartClient = true;
     let running = await findGame();
+    // The same when the server was stopped by an earlier call (server_stop, world_restore): the
+    // join would only fail after ~90 s.
+    if (running && !wasUp && !restartClient && running.pid === joinedPid) { restartClient = true; stamp('the server stopped since this client joined it: restarting the client'); }
     if (running && restartClient) { await stopClient(); stamp('client stopped'); running = null; }
     if (wasUp && restartServer) { await serverStop(); stamp('server stopped'); }
     // Starting the server and launching the client are independent: side by side on a cold start.
@@ -1744,7 +1754,7 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
     const skin = await reapplySkin(w);
     if (skin) stamp(skin);
     await sleep(500);
-    const errs = readLog(s.dir).slice(fromSeq).filter((l) => /ERROR|error|Exception/.test(l.line)).map((l) => l.line);
+    const errs = readLog(s.dir).slice(fromSeq).filter((l) => /ERROR|error|Exception/.test(l.line) && !expectedError(l.line)).map((l) => l.line);
     if (errs.length) steps.push('server errors since join:', ...errs.slice(-30));
     return { content: [{ type: 'text', text: steps.join('\n') }, await screenshotContent()] };
   } catch (e) {
@@ -2647,7 +2657,7 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
   let perf = null;
   if (journalOk) { try { perf = await botCall({ op: 'tps', seconds: Math.min(60, Math.ceil((Date.now() - t0) / 1000)) }, 6000); } catch {} }
   await sleep(800); // give late script errors time to be printed
-  const errors = readLog(s.dir).slice(logFrom).map((l) => l.line).filter((l) => /ERROR|\bERR\b|\[Scripting\].*(error|Error)|Exception/.test(l)).slice(-30);
+  const errors = readLog(s.dir).slice(logFrom).map((l) => l.line).filter((l) => /ERROR|\bERR\b|\[Scripting\].*(error|Error)|Exception/.test(l) && !expectedError(l)).slice(-30);
   const summary = { steps: a.steps.length, ran: results.length, failedAt: failed, seconds: +((Date.now() - t0) / 1000).toFixed(1), perf, serverErrors: errors.length ? errors : 'none', video, journal: journalOk ? 'on' : `off (${journalWhy})` };
   const full = { summary, results };
   const content = [{ type: 'text', text: a.detail ? JSON.stringify(full, null, 1) : sequenceReport(full, STEP_KEYS, a) }];
