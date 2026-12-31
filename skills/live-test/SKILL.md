@@ -95,7 +95,7 @@ Only one real client per session can join a server (all clients share one Micros
 - They have no screen (no forms, HUD or client UI) and no player properties; entity taps may not raise `playerInteractWithEntity`. Code that relies on a join flow (e.g. a platform API's player state) may skip them and log errors for them.
 - What a bot wears and holds shows on your client, also when set by `replaceitem` or a script: when either hand changes, the bot pack runs the server mod's `/bedmcpequip <player>` (you can run it too, on any player). Without the mod (not LeviLamina 26.60, or `"skins": false`) the off hand shows only after your client rejoins, and the main hand is shown by switching the bot to the next hotbar slot for one tick (scripts under test can see that tick).
 - With `gamerule pvp false` a bot's hit on a player is refused (the reply says so).
-- The world needs the Beta APIs experiment (`@minecraft/server-gametest` is beta only).
+- The world needs the Beta APIs experiment (`@minecraft/server-gametest` is beta only). If it is off, `server_start {betaApis:true}` turns it on in the server's copy of the world; the project's world is not changed.
 
 ## Several sessions
 

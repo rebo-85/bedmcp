@@ -28,6 +28,7 @@ import { cameraPath, followPath, mouseSteps } from './camera.mjs';
 import { sequenceReport, checkExpect } from './sequence-report.mjs';
 import { createDebugger } from './debugger.mjs';
 import { limitCall, progress } from './limit.mjs';
+import { betaApis, withBetaApis } from './leveldat.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const expandEnv = (s) => (typeof s === 'string' ? s.replace(/%([^%]+)%/g, (_, k) => process.env[k] ?? `%${k}%`) : s);
@@ -49,6 +50,7 @@ const inside = (dir, root) => { const d = normPath(dir), r = normPath(root); ret
 // The project folder is CLAUDE_PROJECT_DIR when the host sets it, else the working directory.
 let PROJECT_DIR = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());
 let PROJECT_SET = false;
+let betaAsked = null; // the betaApis param, kept for the session; null: the project's "betaApis"
 const PROJECT_DIR_FROM = process.env.CLAUDE_PROJECT_DIR ? "CLAUDE_PROJECT_DIR" : "the working directory";
 const USER_DIR = expandEnv(process.env.BEDMCP_HOME || '%USERPROFILE%\\.bedmcp');
 const PROJECT_FILES = ['bedmcp.json', '.bedmcp.json'];
@@ -76,6 +78,7 @@ function projectOf(layer, baseDir) {
     variants: legacy ? layer.server.variants : layer.variants,
     serverProperties: layer.serverProperties,
     graphics: layer.graphics,
+    betaApis: layer.betaApis,
   };
 }
 function loadConfig() {
@@ -110,7 +113,7 @@ function loadConfig() {
     if (fallback?.root && (env || inside(PROJECT_DIR, fallback.root) || samePath(PROJECT_DIR, join(here, '..')))) project = fallback;
   }
   project ??= { root: PROJECT_DIR };
-  return { ...machine, server: { ...machine.server, sourceDir: project.root, variants: project.variants }, build: project.build, resourcePacks: project.resourcePacks, behaviorPacks: project.behaviorPacks, world: project.world, serverProperties: project.serverProperties, graphics: project.graphics ?? machine.graphics };
+  return { ...machine, server: { ...machine.server, sourceDir: project.root, variants: project.variants }, build: project.build, resourcePacks: project.resourcePacks, behaviorPacks: project.behaviorPacks, world: project.world, serverProperties: project.serverProperties, graphics: project.graphics ?? machine.graphics, betaApis: project.betaApis };
 }
 let cfg, CONFIG_ERROR = null;
 try { cfg = loadConfig(); } catch (e) { CONFIG_ERROR = e.message; cfg = { server: { sourceDir: PROJECT_DIR } }; }
@@ -183,9 +186,19 @@ function writeJson(f, o) {
 }
 const ago = (t) => `${Math.round((Date.now() - t) / 60000)} min ago`;
 
+// A name the owner can recognize in lists: the project folder, with the folder above its dot folder
+// when it sits in one (.agent/gbtest, .claude/worktrees/x). The desktop app's start folder says nothing.
+function chatName(dir) {
+  if (inside(dir, process.env.SystemRoot || 'C:\\Windows')) return 'chat without a project';
+  const parts = resolve(dir).split(/[\\/]+/).filter(Boolean);
+  const dot = parts.findIndex((p, i) => i > 0 && p.startsWith('.'));
+  return dot > 0 && dot < parts.length - 1 ? `${parts[dot - 1]}/${parts.at(-1)}` : parts.at(-1);
+}
+
 const me = {
   pid: ME,
-  name: `${basename(process.cwd())}#${ME}`,
+  name: `${chatName(SOURCE_DIR)}#${ME}`,
+  named: false, // true once server_sessions gave this chat its own name
   activity: '',
   cwd: process.cwd(),
   startedAt: Date.now(),
@@ -482,14 +495,16 @@ function applyProject(dir) {
   let next;
   try { next = loadConfig(); } catch (e) { PROJECT_DIR = prev; loadConfig(); throw new Error(`project ${d}: ${e.message}`); }
   takeProjectConfig(next);
-  me.project = SOURCE_DIR; PROJECT_SET = true; saveMe();
+  me.project = SOURCE_DIR; PROJECT_SET = true; betaAsked = null;
+  if (!me.named) me.name = `${chatName(SOURCE_DIR)}#${ME}`;
+  saveMe();
   // Only named in the error of a later restart, never reused silently: another chat may work on another project.
   try { writeJson(join(STATE, 'last-project.json'), { project: SOURCE_DIR }); } catch (e) { log('state:', e.message); }
   return `project switched to ${SOURCE_DIR} (config: ${CONFIG_SOURCES.at(-1) ?? 'found by looking'})`;
 }
 // The project part of a fresh config (the machine part stays as the MCP started with it).
 function takeProjectConfig(next) {
-  cfg = { ...cfg, server: { ...cfg.server, sourceDir: next.server.sourceDir, variants: next.server.variants }, build: next.build, resourcePacks: next.resourcePacks, behaviorPacks: next.behaviorPacks, world: next.world, serverProperties: next.serverProperties, graphics: next.graphics };
+  cfg = { ...cfg, server: { ...cfg.server, sourceDir: next.server.sourceDir, variants: next.server.variants }, build: next.build, resourcePacks: next.resourcePacks, behaviorPacks: next.behaviorPacks, world: next.world, serverProperties: next.serverProperties, graphics: next.graphics, betaApis: next.betaApis };
   CONFIG_ERROR = null;
   SOURCE_DIR = resolve(expandEnv(cfg.server.sourceDir ?? PROJECT_DIR));
   VARIANTS = cfg.server.variants && Object.keys(cfg.server.variants).length ? cfg.server.variants : null;
@@ -565,14 +580,17 @@ function packName(dir, header) {
   } catch { return name; }
 }
 
-// Beta APIs is the "gametest" experiment, one byte in the world's level.dat. null: cannot tell.
-function betaApis(world) {
-  try {
-    const dat = readFileSync(join(world, 'level.dat'));
-    const tag = Buffer.from('\x01\x08\x00gametest', 'latin1');
-    const at = dat.indexOf(tag);
-    return at >= 0 && dat[at + tag.length] === 1;
-  } catch { return null; }
+const wantsBeta = () => betaAsked ?? cfg.betaApis === true;
+// Beta APIs on in this server's world copy, so the bot pack loads. Never in the project's own world.
+function enableBetaApis(s) {
+  const world = join(s.dir, 'worlds', levelName(s.dir));
+  const own = worldSource()?.src;
+  if (samePath(SOURCE_DIR, s.dir) || (own && samePath(own, world))) throw new Error('betaApis: this server runs the project\'s own world, not a copy, so bedmcp does not change it. Turn Beta APIs on in the world yourself.');
+  const file = join(world, 'level.dat');
+  if (!existsSync(file)) return 'Beta APIs not turned on: the world copy has no level.dat';
+  if (betaApis(world)) return null;
+  writeFileSync(file, withBetaApis(readFileSync(file)));
+  return 'Beta APIs turned on in the world copy (the project\'s world is unchanged)';
 }
 
 // Packs layout: the world copy lists the project's packs (uuid and current version), so they run.
@@ -588,7 +606,7 @@ function enablePacks(s) {
       const h = readManifest(d)?.header;
       if (!h?.uuid) continue;
       list = [{ pack_id: h.uuid, version: h.version }, ...list.filter((p) => p.pack_id !== h.uuid)];
-      on.push(packName(d, h));
+      on.push(`${packName(d, h)} (${kind})`);
     }
     if (list.length) writeFileSync(f, JSON.stringify(list, null, 4));
   }
@@ -764,7 +782,10 @@ async function serverStart({ timeoutMs = 180000 } = {}) {
   const s = await srv();
   return withLock(`server-${s.name}`, async () => {
     const up = await runningServer();
-    if (up) return { alreadyRunning: true, server: s.name, pid: up.pid, world: levelName(s.dir) };
+    if (up) {
+      const off = wantsBeta() && betaApis(join(s.dir, 'worlds', levelName(s.dir))) === false;
+      return { alreadyRunning: true, server: s.name, pid: up.pid, world: levelName(s.dir), ...(off ? { note: 'betaApis: the server already runs with Beta APIs off; server_restart turns it on' } : {}) };
+    }
     const created = await ensureServer(s);
     const stray = await strayServers(s.dir);
     if (stray.length) throw new Error(`a bedrock_server of ${s.dir} runs (pid ${stray.join(', ')}) but Be.D.D. does not list it as running; it may still be starting or stopping. Wait and retry. This MCP never kills a server.`);
@@ -775,6 +796,7 @@ async function serverStart({ timeoutMs = 180000 } = {}) {
     if (existsSync(corrupted)) throw new Error(`the world is marked corrupted (${corrupted}): ${readFileSync(corrupted, 'utf8').trim()}. Restore it (bedmcp\\backups, or world_import from the project) before starting.`);
     const backup = /copied fresh/.test(synced ?? '') ? null : backupWorld(s);
     const packsOn = [enablePacks(s), enableVariantPacks(s)].filter(Boolean).join('; ') || null;
+    const beta = wantsBeta() ? enableBetaApis(s) : null;
     try { installBotPack(s); } catch (e) { log('bot pack:', e.message); }
     try { installInspectPack(s); } catch (e) { log('inspect pack:', e.message); }
     // Never into the project itself (like the bot pack); off with "skins": false.
@@ -786,7 +808,7 @@ async function serverStart({ timeoutMs = 180000 } = {}) {
     let lines = readLog(s.dir);
     while (!lines.some((l) => SERVER_READY.test(l.line)) && Date.now() < end) { await sleep(500); lines = readLog(s.dir); }
     const errors = lines.map((l) => l.line).filter((l) => /ERROR|\[Scripting\].*(error|Error)|Exception/.test(l) && !expectedError(l));
-    return { server: s.name, pid: info.pid, port: s.port, ready: lines.some((l) => SERVER_READY.test(l.line)), dir: s.dir, world: levelName(s.dir), created, synced: [synced, packsOn].filter(Boolean).join('; ') || null, backup, errors: errors.slice(-40) };
+    return { server: s.name, pid: info.pid, port: s.port, ready: lines.some((l) => SERVER_READY.test(l.line)), dir: s.dir, world: levelName(s.dir), created, synced: [synced, packsOn, beta].filter(Boolean).join('; ') || null, backup, errors: errors.slice(-40) };
   });
 }
 
@@ -1467,7 +1489,7 @@ async function setupCheck() {
   if (VARIANTS) add(true, 'variants', Object.entries(VARIANTS).map(([k, v]) => `${k}: ${variantWorld(v)}`).join('; '));
   add(true, 'hot mod', cfg.hotMod === false ? 'off' : existsSync(join(HOT_BUILD, 'BedmcpHot.dll')) ? 'BedmcpHot ready (LeviLamina 26.60.x)' : 'not built: rejoins take ~4 s longer');
   const beta = worldOk ? betaApis(ws.src) : null;
-  add(true, 'bots', cfg.bots === false ? 'off' : beta === false ? 'unavailable in this world: Beta APIs is off (the event journal is off too). The other tools work; turn the experiment on in the world to use bots.' : beta ? 'on (Beta APIs is on in this world)' : 'on (needs the Beta APIs experiment in the world)');
+  add(true, 'bots', cfg.bots === false ? 'off' : beta ? 'on (Beta APIs is on in this world)' : wantsBeta() ? 'on (betaApis turns Beta APIs on in the server\'s copy of the world when the server starts)' : beta === false ? 'unavailable in this world: Beta APIs is off (the event journal is off too). The other tools work; pass betaApis:true to server_start or dev_cycle to turn it on in the server\'s copy of the world.' : 'on (needs the Beta APIs experiment in the world)');
   return { project: SOURCE_DIR, projectDir: PROJECT_DIR, ready: checks.every((c) => c.ok), checks };
 }
 reg('setup_check', 'Check that bedmcp can run here: Node, Be.D.D., the Minecraft instance, the test server, and what it found in this project (world, packs, build steps, variants), with the fix for anything missing. Cheap; changes nothing. Run it first in a new project or when a tool says something is missing.', {}, async () => text(await setupCheck()));
@@ -1478,7 +1500,7 @@ reg('server_sessions', 'This session\'s slot and server, and the other Claude se
   activity: z.string().optional().describe('what this session is doing, e.g. "testing the shop form"'),
   ...(VARIANTS ? { variant: variantArg.variant.describe('pick the project variant for this session (takes effect at the next server start or dev_cycle)') } : {}),
 }, async ({ name, activity, variant: v }) => {
-  if (name) me.name = `${name}#${ME}`;
+  if (name) { me.name = `${name}#${ME}`; me.named = true; }
   if (activity !== undefined) me.activity = activity;
   setVariant(v);
   const s = await srv();
@@ -1494,13 +1516,17 @@ reg('server_sessions', 'This session\'s slot and server, and the other Claude se
 });
 
 // --- server
-reg('server_start', 'Start this session\'s test server (created on first use as a copy of the base server, with its own copy of the project\'s world). Does nothing when it already runs (unless it runs another variant). Optionally build the packs first.', { build: z.boolean().optional(), ...variantArg }, async ({ build, variant: v }) => {
+const betaArg = { betaApis: z.boolean().optional().describe('turn the Beta APIs experiment on in the server\'s copy of the world (never the project\'s world), so bots and world_events work. Applies when the server starts; kept for the session (default: "betaApis" in bedmcp.json, else off). Players may run without it, so also test with it off.') };
+const setBeta = (v) => { if (v !== undefined) betaAsked = v; };
+reg('server_start', 'Start this session\'s test server (created on first use as a copy of the base server, with its own copy of the project\'s world). Does nothing when it already runs (unless it runs another variant). Optionally build the packs first.', { build: z.boolean().optional(), ...variantArg, ...betaArg }, async ({ build, variant: v, betaApis: beta }) => {
+  setBeta(beta);
   const switched = await applyVariant(v);
   const b = build ? await runBuild() : null;
   return text({ build: b, variant: variantNote(), switched, ...(await serverStart()) });
 });
 reg('server_stop', 'Stop this session\'s server cleanly ("stop" command; waits up to 2 min; never kills).', {}, async () => text(await serverStop()));
-reg('server_restart', 'Stop and start this session\'s server, optionally building the packs in between. Leaves the world first; does NOT rejoin (use dev_cycle for the full loop: the client must restart too).', { build: z.boolean().optional(), ...variantArg }, async ({ build, variant: v }) => {
+reg('server_restart', 'Stop and start this session\'s server, optionally building the packs in between. Leaves the world first; does NOT rejoin (use dev_cycle for the full loop: the client must restart too).', { build: z.boolean().optional(), ...variantArg, ...betaArg }, async ({ build, variant: v, betaApis: beta }) => {
+  setBeta(beta);
   setVariant(v);
   try { await leave(); } catch {}
   await serverStop();
@@ -1695,7 +1721,9 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
   restartServer: z.boolean().optional().describe('restart the server (default false). Needed for BP JSON changes only'),
   restartClient: z.boolean().optional().describe('restart the game client instead of leave + rejoin (default false)'),
   ...variantArg,
-}, async ({ build = true, restartServer = false, restartClient = false, variant: v }) => {
+  ...betaArg,
+}, async ({ build = true, restartServer = false, restartClient = false, variant: v, betaApis: beta }) => {
+  setBeta(beta);
   setVariant(v);
   const steps = [];
   const t0 = Date.now();
@@ -1703,6 +1731,7 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
   const startServer = async () => {
     const st = await serverStart(); stamp(`server ${st.alreadyRunning ? 'kept running' : 'started'}${st.created ? ` (${st.created})` : ''}${st.errors?.length ? ` with ${st.errors.length} error lines` : ''}`);
     if (st.errors?.length) steps.push(...st.errors.map((e) => `   ! ${e}`));
+    if (st.note) steps.push(st.note);
   };
   const freshClient = async () => {
     if (await findGame()) { await stopClient(); stamp('client stopped'); }
@@ -2301,7 +2330,7 @@ reg('release_input', 'Release every held key/button and stop movement.', {}, asy
 function botPackError(dir) {
   const line = readLog(dir).map((l) => l.line).findLast((l) => /\bERR\b.*Plugin \[bedmcp bots\b/.test(l));
   if (!line) return null;
-  if (/Beta APIs experiment is not enabled/i.test(line)) return 'the world lacks the Beta APIs experiment, which the bot pack needs: turn it on in the project\'s test world for bots and the journal (entities with details:true works without it)';
+  if (/Beta APIs experiment is not enabled/i.test(line)) return 'the world lacks the Beta APIs experiment, which the bot pack needs: pass betaApis:true to server_restart (server copy only), or turn it on in the project\'s test world, for bots and the journal (entities with details:true works without it)';
   return `the bot pack did not load: ${line.slice(line.indexOf('Plugin ['))}`;
 }
 async function botCall(q, timeoutMs) {
@@ -2404,7 +2433,11 @@ async function locateByCommand(t) {
   return { at, eye: { ...at, y: at.y + (isPlayer ? EYE : 1) }, who: { type: isType ? t : isPlayer ? 'minecraft:player' : undefined, id: String(hit.uniqueId), name: isType || isId ? undefined : t } };
 }
 async function locate(t) {
-  if (Array.isArray(t) || (t && typeof t === 'object')) { const v = toVec(t); return { at: v, eye: { ...v, y: v.y + 0.5 } }; }
+  if (Array.isArray(t) || (t && typeof t === 'object')) {
+    const v = toVec(t);
+    if (![v.x, v.y, v.z].every(Number.isFinite)) throw new Error(`${JSON.stringify(t)} is not a target: give [x, y, z], a player or bot name, an entity id or a type. In a sequence step the target is the value itself: {"walk_to": target, "within": n}, not {"walk_to": {"target": ..., "within": n}}.`);
+    return { at: v, eye: { ...v, y: v.y + 0.5 } };
+  }
   if (cfg.bots === false || botPackError((await srv()).dir)) return locateByCommand(String(t));
   const r = await botCall({ op: 'locate', target: t, from: me.player ?? undefined }, 6000);
   return { at: r.at, eye: r.eye, who: { type: r.type, id: r.id, name: r.name } };

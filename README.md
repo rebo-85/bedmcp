@@ -77,7 +77,10 @@ bedmcp reads `bedmcp.json` again before `build_packs`, `dev_cycle`, `server_star
 `server_restart`, so an edit applies without restarting the chat (`serverProperties` and `world`
 take effect when the server starts again). Machine settings (`config.json`) are read once.
 
-The world needs the **Beta APIs** experiment if your scripts (or the bots) use beta modules.
+The world needs the **Beta APIs** experiment if your scripts (or the bots) use beta modules. If the
+project's world has it off, pass `betaApis: true` to `server_start`, `server_restart` or `dev_cycle`
+(or set `"betaApis": true` in `bedmcp.json`): bedmcp turns it on in the server's copy of the world only,
+never in the project's world. Players may run without it, so also test with it off.
 
 **BDS-style projects.** If the project folder is itself a server folder (`server.properties`,
 `development_behavior_packs`, `development_resource_packs`, `worlds/`), bedmcp uses it as it is: its
