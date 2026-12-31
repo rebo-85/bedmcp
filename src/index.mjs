@@ -550,10 +550,29 @@ function enableVariantPacks(s) {
     const h = readManifest(d)?.header;
     if (!h?.uuid) { log(`variant pack ${d}: no manifest`); continue; }
     list = [{ pack_id: h.uuid, version: h.version }, ...list.filter((p) => p.pack_id !== h.uuid)];
-    on.unshift(`${h.name ?? basename(d)} ${h.version.join('.')}`);
+    on.unshift(`${packName(d, h)} ${h.version.join('.')}`);
   }
   writeFileSync(f, JSON.stringify(list, null, 4));
   return on.length ? `variant packs first in the world copy: ${on.join(', ')}` : null;
+}
+
+// A manifest name such as "pack.name" is a key: the name players see is in the pack's texts.
+function packName(dir, header) {
+  const name = header?.name ?? basename(dir);
+  try {
+    const line = readFileSync(join(dir, 'texts', 'en_US.lang'), 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).find((l) => l.startsWith(`${name}=`));
+    return line?.slice(name.length + 1).split('\t#')[0].trim() || name;
+  } catch { return name; }
+}
+
+// Beta APIs is the "gametest" experiment, one byte in the world's level.dat. null: cannot tell.
+function betaApis(world) {
+  try {
+    const dat = readFileSync(join(world, 'level.dat'));
+    const tag = Buffer.from('\x01\x08\x00gametest', 'latin1');
+    const at = dat.indexOf(tag);
+    return at >= 0 && dat[at + tag.length] === 1;
+  } catch { return null; }
 }
 
 // Packs layout: the world copy lists the project's packs (uuid and current version), so they run.
@@ -569,7 +588,7 @@ function enablePacks(s) {
       const h = readManifest(d)?.header;
       if (!h?.uuid) continue;
       list = [{ pack_id: h.uuid, version: h.version }, ...list.filter((p) => p.pack_id !== h.uuid)];
-      on.push(h.name ?? basename(d));
+      on.push(packName(d, h));
     }
     if (list.length) writeFileSync(f, JSON.stringify(list, null, 4));
   }
@@ -1447,7 +1466,8 @@ async function setupCheck() {
   add(true, 'build steps', (cfg.build ?? []).map((b) => [b.cmd, ...(b.args ?? [])].join(' ')).join(' && ') || 'none (build_packs and dev_cycle only reload)');
   if (VARIANTS) add(true, 'variants', Object.entries(VARIANTS).map(([k, v]) => `${k}: ${variantWorld(v)}`).join('; '));
   add(true, 'hot mod', cfg.hotMod === false ? 'off' : existsSync(join(HOT_BUILD, 'BedmcpHot.dll')) ? 'BedmcpHot ready (LeviLamina 26.60.x)' : 'not built: rejoins take ~4 s longer');
-  add(true, 'bots', cfg.bots === false ? 'off' : 'on (needs the Beta APIs experiment in the world)');
+  const beta = worldOk ? betaApis(ws.src) : null;
+  add(true, 'bots', cfg.bots === false ? 'off' : beta === false ? 'unavailable in this world: Beta APIs is off (the event journal is off too). The other tools work; turn the experiment on in the world to use bots.' : beta ? 'on (Beta APIs is on in this world)' : 'on (needs the Beta APIs experiment in the world)');
   return { project: SOURCE_DIR, projectDir: PROJECT_DIR, ready: checks.every((c) => c.ok), checks };
 }
 reg('setup_check', 'Check that bedmcp can run here: Node, Be.D.D., the Minecraft instance, the test server, and what it found in this project (world, packs, build steps, variants), with the fix for anything missing. Cheap; changes nothing. Run it first in a new project or when a tool says something is missing.', {}, async () => text(await setupCheck()));
@@ -2269,7 +2289,7 @@ async function readChat(close) {
 }
 reg('chat_read', 'Read the chat history, including lines that already faded from the screen: opens the chat, reads it, closes it. Needs no screen open.', {}, async () => text(await readChat(false)));
 reg('close_screen', 'Close whatever form, menu or chat is in front. Does nothing on the normal game view (a blind ESC would open the pause menu).', {}, async () => text({ closed: (await clearScreen(true)) ?? 'nothing was open' }));
-reg('blocks', 'Read blocks and container contents on this session\'s server without changing anything. A box from-to of at most 32768 blocks: returns counts per block type, containers with their items, and with "type" (part of a block id, e.g. "chest") the positions of matching blocks. Only loaded chunks can be read.', {
+reg('blocks', 'Read blocks and container contents on this session\'s server without changing anything. A box from-to of at most 32768 blocks: returns counts per block type, containers with their items ([slot, id, count, custom name if any, then {damage, maxDurability} for a worn item]), and with "type" (part of a block id, e.g. "chest") the positions of matching blocks. Only loaded chunks can be read.', {
   from: z.array(z.number()).length(3), to: z.array(z.number()).length(3).optional(), type: z.string().optional(), dimension: z.enum(['overworld', 'nether', 'the_end']).optional(),
 }, async (a) => text(await readBlocks(a)));
 reg('release_input', 'Release every held key/button and stop movement.', {}, async () => text(await call('release')));
@@ -2733,7 +2753,7 @@ reg('debug', 'Script debugger on this session\'s test server (the protocol of th
   }
 });
 
-reg('entities', 'List entities with position via the server ("querytarget"), around this session\'s player. selector example: @e[type=minecraft:zombie,r=30] or @e[family=mob]. Positions are relative to the player when r= is used. details:true gives one JSON line per entity with type, position, name, health [current, max], color, variant, baby/tamed/sheared/saddled, tags, effects and dynamic properties (works without Beta APIs).', { selector: z.string().optional(), player: z.string().optional(), details: z.boolean().optional() }, async ({ selector = '@e[r=32]', player, details }) => {
+reg('entities', 'List entities with position via the server ("querytarget"), around this session\'s player. selector example: @e[type=minecraft:zombie,r=30] or @e[family=mob]. Positions are relative to the player when r= is used. details:true gives one JSON line per entity with type, position, name, health [current, max], color, variant, baby/tamed/sheared/saddled, tags, effects and dynamic properties, and for a dropped item its id, count, custom name and durability (works without Beta APIs).', { selector: z.string().optional(), player: z.string().optional(), details: z.boolean().optional() }, async ({ selector = '@e[r=32]', player, details }) => {
   if (details) return text(await entityDetails(selector, player));
   return text(await serverCommand(`execute as ${await target(player)} at @s run querytarget ${selector}`, { waitMs: 2500 }));
 });

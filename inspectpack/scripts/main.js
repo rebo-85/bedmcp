@@ -3,10 +3,18 @@ import { system, world } from '@minecraft/server';
 
 const round = (n) => Math.round(n * 100) / 100;
 
+// What a stack is beyond its id: the custom name, and the wear of a tool.
+function wear(item) {
+  const d = item.getComponent('minecraft:durability');
+  return d ? { damage: d.damage, maxDurability: d.maxDurability } : undefined;
+}
+
 function details(e) {
   const has = (c) => { try { return e.getComponent(c); } catch { return undefined; } };
   const out = { type: e.typeId, id: e.id, pos: [e.location.x, e.location.y, e.location.z].map(round) };
   if (e.nameTag) out.name = e.nameTag;
+  const stack = has('minecraft:item')?.itemStack;
+  if (stack) out.item = { id: stack.typeId, count: stack.amount, ...(stack.nameTag ? { name: stack.nameTag } : {}), ...wear(stack) };
   const health = has('minecraft:health');
   if (health) out.health = [round(health.currentValue), round(health.effectiveMax)];
   for (const c of ['color', 'color2', 'variant', 'mark_variant', 'skin_id']) {
@@ -43,7 +51,9 @@ function blocks(dimension, box, type) {
     const items = [];
     for (let slot = 0; slot < container.size; slot++) {
       const item = container.getItem(slot);
-      if (item) items.push([slot, item.typeId, item.amount, ...(item.nameTag ? [item.nameTag] : [])]);
+      if (!item) continue;
+      const used = wear(item);
+      items.push([slot, item.typeId, item.amount, ...(item.nameTag ? [item.nameTag] : []), ...(used?.damage ? [used] : [])]);
     }
     out.containers.push({ pos: [x, y, z], type: id, items });
   }
