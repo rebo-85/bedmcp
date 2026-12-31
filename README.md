@@ -340,3 +340,6 @@ and [LeviLauncher](https://github.com/LiteLDev/LeviLauncher) by LiteLDev. Not af
 - `sequence_last` returns the finished steps of the last sequence, also when that call was interrupted.
 - `blocks` (tool and step) reads block counts, matching positions and container items in a box without changing anything. The chunks must be loaded.
 - A `command` step that reports `success=false` is shown as `NOOP`. It does not fail the sequence.
+- A `game_action` step does what the `game_action` tool does, e.g. `{ "game_action": "drop" }`.
+- `server_command` with `chat: true` also returns the chat lines the client got meanwhile (script messages do not reach the server log).
+- When the world journal is off, `sequence` says why once, not on every run.

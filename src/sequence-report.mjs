@@ -26,7 +26,7 @@ export function sequenceReport({ summary, results }, keys, { eventsPerStep } = {
     summary.failedAt ? `stopped at step ${summary.failedAt}` : null,
     `${summary.seconds} s`,
     summary.perf?.tps ? `tps ${summary.perf.tps}` : null,
-    summary.journal === 'on' ? null : `journal ${summary.journal}`,
+    summary.journal === 'on' || summary.journalTold ? null : `journal ${summary.journal}`,
     summary.video ? `video ${json(summary.video)}` : null,
   ].filter(Boolean).join(' | ')];
   if (summary.serverErrors !== 'none') lines.push('server errors:', ...summary.serverErrors.map((e) => `  ${e}`));

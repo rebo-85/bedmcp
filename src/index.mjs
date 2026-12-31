@@ -1533,7 +1533,7 @@ reg('server_restart', 'Stop and start this session\'s server, optionally buildin
   const b = build ? await runBuild() : null;
   return text({ build: b, variant: variantNote(), ...(await serverStart()) });
 });
-reg('server_command', 'Run a command on this session\'s server (as the server, full permissions) and return its output. Use "execute as <player> at @s run ..." to act as the player. Examples: "tp Steve 0 80 0", "querytarget @e[type=zombie,r=20]" (JSON with positions), "scriptevent ns:id msg", "reload" (scripts and functions).', { command: z.string(), waitMs: num.optional().describe('max ms to wait (default 2000)'), scriptLogs: z.boolean().optional().describe('also return [Scripting] log lines printed meanwhile') }, async ({ command, waitMs, scriptLogs }) => text(await serverCommand(command, { waitMs, scriptLogs })));
+reg('server_command', 'Run a command on this session\'s server (as the server, full permissions) and return its output. Use "execute as <player> at @s run ..." to act as the player. Examples: "tp Steve 0 80 0", "querytarget @e[type=zombie,r=20]" (JSON with positions), "scriptevent ns:id msg", "reload" (scripts and functions).', { command: z.string(), waitMs: num.optional().describe('max ms to wait (default 2000)'), scriptLogs: z.boolean().optional().describe('also return [Scripting] log lines printed meanwhile'), chat: z.boolean().optional().describe('also return the chat lines this session\'s client got meanwhile, e.g. a script\'s sendMessage (opens the chat before and after; needs the client in the world with no screen open)') }, async ({ command, waitMs, scriptLogs, chat }) => text(await (chat ? commandWithChat : serverCommand)(command, { waitMs, scriptLogs })));
 reg('server_logs', 'Read this session\'s server log (logs/console.log: the whole console, script logs included; it starts anew at every server start). Last N lines, optional regex filter, or only lines after a seq number (line number).', { lines: num.optional(), filter: z.string().optional(), sinceSeq: num.optional() }, async ({ lines = 80, filter, sinceSeq }) => {
   const s = await srv();
   let l = readLog(s.dir);
@@ -2183,7 +2183,8 @@ reg('respawn', 'Press Respawn on the death screen (ui_read cannot use that scree
   if (/gameplay\/death/.test(await view())) throw new Error('still on the death screen after the click: use screenshot and mouse');
   return text({ respawned: true, ...(await worldState()) });
 });
-reg('game_action', 'drop | dropAll | inventory | perspective | pause | swing.', { name: z.enum(['drop', 'dropAll', 'inventory', 'perspective', 'pause', 'swing']) }, async (a) => text(await call('action', a)));
+const GAME_ACTIONS = ['drop', 'dropAll', 'inventory', 'perspective', 'pause', 'swing'];
+reg('game_action', `${GAME_ACTIONS.join(' | ')}.`, { name: z.enum(GAME_ACTIONS) }, async (a) => text(await call('action', a)));
 reg('key', 'Press/hold/release a key in the game window (names like E, ESC, ENTER, SPACE, LSHIFT, F1, SLASH, T, UP).', { key: z.string(), action: z.enum(['press', 'down', 'up']).optional(), holdMs: num.optional() }, async (a) => text(await call('key', a)));
 reg('type_text', 'Type characters into whatever has focus (a chat line, a text box).', { text: z.string() }, async (a) => text(await call('text', a)));
 reg('mouse', 'Move/click the mouse in the game window at client pixels (x,y) or fractions (rx,ry), or on a UI ref.', { action: z.enum(['move', 'down', 'up', 'click', 'wheel']).optional(), x: num.optional(), y: num.optional(), rx: num.optional(), ry: num.optional(), ref: z.string().optional(), button: z.enum(['left', 'right', 'middle']).optional(), notches: num.optional() }, async (a) => {
@@ -2315,6 +2316,37 @@ async function readChat(close) {
   let closed;
   try { view = (await call('ui', {})).view; } finally { closed = await closeChat(); }
   return closed ? view : `${view}\nThe chat is still open: call close_screen.`;
+}
+// The message lines of a chat screen view: the texts inside its messages list.
+function chatLines(view) {
+  const lines = [];
+  let depth = null;
+  for (const line of String(view).split('\n')) {
+    const indent = line.length - line.trimStart().length;
+    if (depth !== null && indent <= depth) break;
+    if (/scroll messages_scroll_view/.test(line)) depth = indent;
+    else if (depth !== null) { const m = line.match(/^\s*- text "(.*)"/); if (m) lines.push(m[1]); }
+  }
+  return lines;
+}
+// What `after` holds beyond `before`; old lines may have dropped off the top of the history.
+function newLines(before, after) {
+  for (let k = Math.min(before.length, after.length); k > 0; k--) {
+    if (before.slice(-k).every((line, i) => line === after[i])) return after.slice(k);
+  }
+  return after;
+}
+// Script messages (sendMessage, tellraw) reach the client's chat, not the server log.
+async function commandWithChat(command, opts) {
+  let before, why;
+  try { before = chatLines(await readChat(false)); } catch (e) { why = e.message; }
+  const out = await serverCommand(command, opts);
+  let added = [];
+  if (before) {
+    await sleep(500);
+    try { added = newLines(before, chatLines(await readChat(false))); } catch (e) { why = e.message; }
+  }
+  return `${out}\n--- chat lines meanwhile:\n${why ? `(not read: ${why})` : added.join('\n') || '(none)'}`;
 }
 reg('chat_read', 'Read the chat history, including lines that already faded from the screen: opens the chat, reads it, closes it. Needs no screen open.', {}, async () => text(await readChat(false)));
 reg('close_screen', 'Close whatever form, menu or chat is in front. Does nothing on the normal game view (a blind ESC would open the pause menu).', {}, async () => text({ closed: (await clearScreen(true)) ?? 'nothing was open' }));
@@ -2614,7 +2646,9 @@ reg('profiler', 'Script CPU profiler of this session\'s test server ("script pro
 // A list of steps run in order by bedmcp, without a round trip per step. Each step is an object with
 // one action key. The world journal runs meanwhile; each step's result lists what happened.
 let seqCloseScreens = false;
-const STEP_KEYS = ['walk_to', 'look_at', 'look', 'attack', 'use', 'wait', 'screenshot', 'ui_read', 'ui_click', 'key', 'command', 'chat', 'bot', 'hotbar', 'jump', 'move', 'tps', 'events', 'close_screen', 'chat_read', 'blocks'];
+// Why the journal is off, as last reported: said once, not on every sequence.
+let journalTold = '';
+const STEP_KEYS = ['walk_to', 'look_at', 'look', 'attack', 'use', 'wait', 'screenshot', 'ui_read', 'ui_click', 'key', 'command', 'chat', 'bot', 'hotbar', 'jump', 'move', 'tps', 'events', 'close_screen', 'chat_read', 'blocks', 'game_action'];
 async function runStep(st) {
   const key = STEP_KEYS.find((k) => st[k] !== undefined);
   if (!key) throw new Error(`a step needs one of: ${STEP_KEYS.join(', ')}`);
@@ -2639,6 +2673,11 @@ async function runStep(st) {
     case 'bot': return botCall(v, v.op === 'move' && v.wait ? (v.timeoutSec ?? 20) * 1000 + 5000 : 15000);
     case 'hotbar': return selectSlot(v);
     case 'jump': return call('input', { jump: true, ttlMs: 200 });
+    case 'game_action': {
+      if (!GAME_ACTIONS.includes(v)) throw new Error(`game_action needs one of: ${GAME_ACTIONS.join(', ')}`);
+      await clearScreen(seqCloseScreens);
+      return call('action', { name: v });
+    }
     case 'move': { const r = await call('input', { move: { x: v.x ?? 0, z: v.z ?? 0 }, jump: v.jump, sprint: v.sprint, sneak: v.sneak, ttlMs: v.ms ?? 1000 }); await sleep((v.ms ?? 1000) + 100); return r; }
     case 'close_screen': return { closed: (await clearScreen(true)) ?? 'nothing was open' };
     case 'chat_read': return { view: await readChat(seqCloseScreens) };
@@ -2647,7 +2686,7 @@ async function runStep(st) {
     case 'events': return { events: (await eventsRead({ filter: typeof v === 'string' ? v : undefined })).events.length };
   }
 }
-reg('sequence', 'Run several steps in a row on this session\'s client, in one call: e.g. walk to A, look at a mob, attack 3 times, wait, screenshot, walk to B, read a form. Steps (one key each): walk_to (target, with optional within/sprint/timeoutSec), look_at (target, with optional durationMs to turn smoothly), look {yaw,pitch} or the look tool\'s smooth form ({yaw,pitch,durationMs} or {points:[...]}, with move and hold to walk or mine while turning), attack (count, with target; or {target,count}), use (true or {target}), wait (seconds), screenshot ("label"), ui_read, ui_click (ref), key, command (server command), chat (client chat line), bot ({op, ...} as the bot tool), hotbar (slot), jump, move {x,z,ms}, tps. Targets: [x,y,z], a player/bot name, an entity id or a type ("minecraft:zombie"). While it runs, the world journal records what happens: each step returns its events (hurt, die, spawn, pickup ...), and the end lists TPS, server errors and, with record, a video file. Stops at the first failing step unless continueOnError. A step fails on an error, not on a command that found nothing: add expect to a step to check its output, a regex ("Found Cow") or {match, not, count, min, max}, e.g. {command: "testfor @e[type=cow]", expect: {count: 1}}.', {
+reg('sequence', 'Run several steps in a row on this session\'s client, in one call: e.g. walk to A, look at a mob, attack 3 times, wait, screenshot, walk to B, read a form. Steps (one key each): walk_to (target, with optional within/sprint/timeoutSec), look_at (target, with optional durationMs to turn smoothly), look {yaw,pitch} or the look tool\'s smooth form ({yaw,pitch,durationMs} or {points:[...]}, with move and hold to walk or mine while turning), attack (count, with target; or {target,count}), use (true or {target}), wait (seconds), screenshot ("label"), ui_read, ui_click (ref), key, command (server command), chat (client chat line), bot ({op, ...} as the bot tool), hotbar (slot), jump, move {x,z,ms}, tps, game_action ("drop", "dropAll", "inventory", "perspective", "pause" or "swing"). Targets: [x,y,z], a player/bot name, an entity id or a type ("minecraft:zombie"). While it runs, the world journal records what happens: each step returns its events (hurt, die, spawn, pickup ...), and the end lists TPS, server errors and, with record, a video file. Stops at the first failing step unless continueOnError. A step fails on an error, not on a command that found nothing: add expect to a step to check its output, a regex ("Found Cow") or {match, not, count, min, max}, e.g. {command: "testfor @e[type=cow]", expect: {count: 1}}.', {
   steps: z.array(z.record(z.any())).min(1).max(100),
   record: z.union([z.boolean(), z.enum(['mp4', 'gif'])]).optional().describe('record the whole sequence as a video (true = mp4)'),
   name: z.string().optional().describe('a short name (video file)'),
@@ -2711,7 +2750,8 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
   if (journalOk) { try { perf = await botCall({ op: 'tps', seconds: Math.min(60, Math.ceil((Date.now() - t0) / 1000)) }, 6000); } catch {} }
   await sleep(800); // give late script errors time to be printed
   const errors = readLog(s.dir).slice(logFrom).map((l) => l.line).filter((l) => /ERROR|\bERR\b|\[Scripting\].*(error|Error)|Exception/.test(l) && !expectedError(l)).slice(-30);
-  const summary = { steps: a.steps.length, ran: results.length, failedAt: failed, seconds: +((Date.now() - t0) / 1000).toFixed(1), perf, serverErrors: errors.length ? errors : 'none', video, journal: journalOk ? 'on' : `off (${journalWhy})` };
+  const summary = { steps: a.steps.length, ran: results.length, failedAt: failed, seconds: +((Date.now() - t0) / 1000).toFixed(1), perf, serverErrors: errors.length ? errors : 'none', video, journal: journalOk ? 'on' : `off (${journalWhy})`, journalTold: !journalOk && journalWhy === journalTold };
+  journalTold = journalOk ? '' : journalWhy;
   const full = { summary, results };
   const content = [{ type: 'text', text: a.detail ? JSON.stringify(full, null, 1) : sequenceReport(full, STEP_KEYS, a) }];
   for (const sh of shots) content.push({ type: 'text', text: `screenshot: ${sh.label}` }, sh.img);
