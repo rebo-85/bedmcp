@@ -29,6 +29,7 @@ import { sequenceReport, checkExpect } from './sequence-report.mjs';
 import { createDebugger } from './debugger.mjs';
 import { limitCall, progress } from './limit.mjs';
 import { betaApis, withBetaApis } from './leveldat.mjs';
+import { expectedError, tidyLog } from './serverlog.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const expandEnv = (s) => (typeof s === 'string' ? s.replace(/%([^%]+)%/g, (_, k) => process.env[k] ?? `%${k}%`) : s);
@@ -770,9 +771,6 @@ async function strayServers(dir) {
   return r.stdout.split(/\r?\n/).map((l) => l.trim().split('|')).filter(([pid, path]) => pid && path && dirname(path).toLowerCase() === d).map(([pid]) => pid);
 }
 
-// The bot pack cannot load in a world without Beta APIs. That is expected, not a server error:
-// botPackError says it where the bots are needed.
-const expectedError = (line) => /Plugin \[bedmcp bots\b.*Beta APIs experiment is not enabled/i.test(line);
 // The client that last joined this session's server (pid): see dev_cycle.
 let joinedPid = null;
 
@@ -1534,15 +1532,17 @@ reg('server_restart', 'Stop and start this session\'s server, optionally buildin
   return text({ build: b, variant: variantNote(), ...(await serverStart()) });
 });
 reg('server_command', 'Run a command on this session\'s server (as the server, full permissions) and return its output. Use "execute as <player> at @s run ..." to act as the player. Examples: "tp Steve 0 80 0", "querytarget @e[type=zombie,r=20]" (JSON with positions), "scriptevent ns:id msg", "reload" (scripts and functions).', { command: z.string(), waitMs: num.optional().describe('max ms to wait (default 2000)'), scriptLogs: z.boolean().optional().describe('also return [Scripting] log lines printed meanwhile'), chat: z.boolean().optional().describe('also return the chat lines this session\'s client got meanwhile, e.g. a script\'s sendMessage (opens the chat before and after; needs the client in the world with no screen open)') }, async ({ command, waitMs, scriptLogs, chat }) => text(await (chat ? commandWithChat : serverCommand)(command, { waitMs, scriptLogs })));
-reg('server_logs', 'Read this session\'s server log (logs/console.log: the whole console, script logs included; it starts anew at every server start). Last N lines, optional regex filter, or only lines after a seq number (line number).', { lines: num.optional(), filter: z.string().optional(), sinceSeq: num.optional() }, async ({ lines = 80, filter, sinceSeq }) => {
+reg('server_logs', 'Read this session\'s server log (logs/console.log: the whole console, script logs included; it starts anew at every server start). Last N lines, optional regex filter, or only lines after a seq number (line number). bedmcp\'s own long answers (blocks, entity details, bot replies) are left out.', { lines: num.optional(), filter: z.string().optional(), sinceSeq: num.optional(), raw: z.boolean().optional().describe('show every line, bedmcp\'s own answers too') }, async ({ lines = 80, filter, sinceSeq, raw }) => {
   const s = await srv();
   let l = readLog(s.dir);
   const last = l.length;
   if (sinceSeq !== undefined) l = l.filter((x) => x.seq > sinceSeq);
   if (filter) { const re = new RegExp(filter, 'i'); l = l.filter((x) => re.test(x.line)); }
-  l = l.slice(-lines);
+  const { shown, hidden } = raw ? { shown: l, hidden: 0 } : tidyLog(l);
+  l = shown.slice(-lines);
   const up = await runningServer().catch(() => null);
-  return text(`server=${s.name} running=${!!up} lastSeq=${last} players=${up ? (await onlinePlayers()).join(', ') || '-' : '-'}\n` + l.map((x) => `${x.seq}| ${x.line}`).join('\n'));
+  const left = hidden ? ` hidden=${hidden} (bedmcp's own answers; raw:true shows them)` : '';
+  return text(`server=${s.name} running=${!!up} lastSeq=${last} players=${up ? (await onlinePlayers()).join(', ') || '-' : '-'}${left}\n` + l.map((x) => `${x.seq}| ${x.line}`).join('\n'));
 });
 reg('wait_until', 'Wait until something happens on this session\'s server, instead of sleeping and checking again. With "command": run it again and again until it succeeds, or until its output matches "match" (e.g. command "testfor @e[type=item,r=5,x=0,y=80,z=0]"). Without "command": wait for a NEW server log line that matches "match" (script console logs are in the log; chat, say messages and command output are not). Needs no Beta APIs. For text on the client\'s screen use wait_for_screen.', {
   command: z.string().optional(),
@@ -1812,7 +1812,16 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
 });
 
 // --- seeing
-reg('screenshot', 'Screenshot of this session\'s game (works while the window is hidden). Returns an image.', { maxWidth: num.optional(), region: z.object({ x: num, y: num, w: num, h: num }).optional(), format: z.enum(['jpeg', 'png']).optional() }, async (a) => ({ content: [await screenshotContent(a)] }));
+reg('screenshot', 'Screenshot of this session\'s game (works while the window is hidden). Returns an image.', { maxWidth: num.optional(), region: z.object({ x: num, y: num, w: num, h: num }).optional(), format: z.enum(['jpeg', 'png']).optional(), hideHud: z.boolean().optional().describe('leave out the HUD, chat lines included (also hotbar, health, crosshair and hand): presses F1 before and after, so the HUD must be showing') }, async ({ hideHud, ...a }) => {
+  if (!hideHud) return { content: [await screenshotContent(a)] };
+  await call('key', { key: 'F1' });
+  try {
+    await sleep(250);
+    return { content: [await screenshotContent(a)] };
+  } finally {
+    await call('key', { key: 'F1' });
+  }
+});
 // --- video: screenshots in a loop, encoded by ffmpeg (src/record.mjs)
 // The recorder grabs frames on its own connection: a request that waits on the main one (a key
 // hold, a walk, a join) must not stall the capture (seen: separate key calls during record start

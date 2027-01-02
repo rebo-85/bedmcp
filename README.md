@@ -143,6 +143,9 @@ points to one file instead):
 - Server: `server_start`, `server_stop`, `server_restart`, `server_command`, `server_logs`, `build_packs`, `world_import`, `world_snapshot`, `world_restore`
 - Client: `game_launch`, `game_stop`, `game_status`, `game_join`, `game_leave`, `session_stop`, `pack_sync`
 - See: `screenshot`, `record` (MP4/GIF video), `ui_read`, `wait_for_screen`, `player_state`, `entities`
+  `screenshot` with `hideHud: true` leaves out the HUD and its chat lines (F1 before and after).
+  `server_logs` leaves out bedmcp's own long answers and labels the bot pack's expected Beta APIs
+  error; `raw: true` shows every line.
   `entities` with `details: true` gives one JSON line per entity (type, position, name, health,
   color, variant, baby/sheared/tamed/saddled, tags, effects, dynamic properties).
 - Act: `ui_click`, `ui_type`, `ui_scroll`, `interact_block`, `teleport`, `look`, `move`, `hotbar`, `mouse_button`, `respawn`, `game_action`, `key`, `type_text`, `mouse`, `client_chat`, `release_input`
