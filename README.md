@@ -77,7 +77,10 @@ bedmcp reads `bedmcp.json` again before `build_packs`, `dev_cycle`, `server_star
 `server_restart`, so an edit applies without restarting the chat (`serverProperties` and `world`
 take effect when the server starts again). Machine settings (`config.json`) are read once.
 
-The world needs the **Beta APIs** experiment if your scripts (or the bots) use beta modules.
+The world needs the **Beta APIs** experiment if your scripts (or the bots) use beta modules. If the
+project's world has it off, pass `betaApis: true` to `server_start`, `server_restart` or `dev_cycle`
+(or set `"betaApis": true` in `bedmcp.json`): bedmcp turns it on in the server's copy of the world only,
+never in the project's world. Players may run without it, so also test with it off.
 
 **BDS-style projects.** If the project folder is itself a server folder (`server.properties`,
 `development_behavior_packs`, `development_resource_packs`, `worlds/`), bedmcp uses it as it is: its
@@ -129,6 +132,7 @@ points to one file instead):
 | `ffmpeg` | `ffmpeg` on PATH (for `record`) |
 | `recordDir` | `stateDir\recordings` |
 | `projects` | `{ "<folder>": { ...bedmcp.json keys } }`, for projects you can't add a file to |
+| `defaultProject` | unset: a project folder to use when bedmcp starts in a Windows folder (the Claude desktop app does) and no `project` was passed. Results of `dev_cycle`, `build_packs`, `server_start` and the like say when they used it |
 
 ## Tools
 
@@ -137,10 +141,18 @@ points to one file instead):
 - Scenarios: `sequence` (many steps in one call), `walk_to` (walk like a player, no teleport)
 - World as data: `world_events` (journal of spawns, damage, deaths, items, positions, TPS), `profiler` (script CPU profile)
 - Code: `debug` (script debugger: breakpoints in TypeScript, stack, variables, eval, live engine stats)
-- Server: `server_start`, `server_stop`, `server_restart`, `server_command`, `server_logs`, `build_packs`, `world_import`
+- Server: `server_start`, `server_stop`, `server_restart`, `server_command`, `server_logs`, `build_packs`, `world_import`, `world_snapshot`, `world_restore`
 - Client: `game_launch`, `game_stop`, `game_status`, `game_join`, `game_leave`, `session_stop`, `pack_sync`
+  `session_stop` with `restore: "<snapshot>"` also puts that `world_snapshot` back once the server is stopped.
+  `game_status` and `server_sessions` give `testClient`: which of the server's players is this session's game.
 - See: `screenshot`, `record` (MP4/GIF video), `ui_read`, `wait_for_screen`, `player_state`, `entities`
-- Act: `ui_click`, `ui_type`, `ui_scroll`, `interact_block`, `teleport`, `look`, `move`, `hotbar`, `mouse_button`, `game_action`, `key`, `type_text`, `mouse`, `client_chat`, `release_input`
+  `screenshot` with `hideHud: true` leaves out the HUD and its chat lines (F1 before and after).
+  `server_logs` leaves out bedmcp's own long answers and labels the bot pack's expected Beta APIs
+  error; `raw: true` shows every line.
+  `entities` with `details: true` gives one JSON line per entity (type, position, name, health,
+  color, variant, baby/sheared/tamed/saddled, tags, effects, dynamic properties).
+- Act: `ui_click`, `ui_type`, `ui_scroll`, `interact_block`, `teleport`, `look`, `move`, `hotbar`, `mouse_button`, `respawn`, `game_action`, `key`, `type_text`, `mouse`, `client_chat`, `release_input`
+  `mouse_button` refuses to press while a screen (chat, a form, a menu) is open.
   `ui_click` also takes `name` + `index` (the n-th control with that name, read just before the
   click) for screens a script keeps sending again, and finds a stale ref again by its layout place.
   `mouse` presses at a point bring the game back from gamepad mode first.
@@ -172,6 +184,9 @@ points to one file instead):
   The client reads its list of global packs only at start: after a switch to another project (or a
   new pack version) `game_join` and `dev_cycle` restart it, and the earlier project's packs come off
   the list.
+- **Entity details** come from a second small pack (`inspectpack/`) that uses only the stable Script
+  API, so it works in worlds without Beta APIs. It is added to the test server's world copy at server
+  start.
 - **Bots** are bedmcp's own behavior pack (`botpack/`), added to the test server's world copy only.
   Requests go through `/scriptevent bedmcp:bot`; the reply comes back as the output of the pack's
   custom command `/bedmcp:botreply`. A bot's held items changed by a command (`replaceitem`, `clear`)
@@ -213,17 +228,40 @@ xmake -y
 ```
 
 Steps: `walk_to`, `look_at`, `look`, `attack`, `use`, `wait`, `screenshot`, `ui_read`, `ui_click`,
-`key`, `command`, `chat`, `bot`, `hotbar`, `jump`, `move`, `tps`. Targets are `[x, y, z]`, a player or
-bot name, an entity id, or a type (the nearest). `walk_to` turns toward the target and holds forward
+`key`, `command`, `chat`, `bot`, `hotbar`, `jump`, `move`, `tps`, `repeat`. Targets are `[x, y, z]`,
+`{"block": [x, y, z]}` (that block's centre), a player or bot name, an entity id, or a type (the nearest). `walk_to` turns toward the target and holds forward
 (jumping small steps, slowing down near the end); it is a straight line, not path finding, and it
 reports a form or menu that takes the input (`closeScreens` presses ESC on them). `attack` is a real
-left click at the crosshair.
+left click at the crosshair. `chat` closes the chat again after sending.
+
+The result is one line per step, with full detail only for a step that failed; `detail: true` returns
+the whole run as JSON. A command that finds nothing does not fail its step by itself: add `expect`
+to check the output, either a regex or `{match, not, count, min, max}` (the numbers are compared with
+the command's count):
+
+```json
+{ "command": "testfor @e[type=cow]", "expect": { "count": 1 } }
+```
+
+`repeat` runs its own steps again and again until a server command succeeds, or until its output
+matches `expect`. The check comes after each pass. It stops with an error after `times` passes (20 by
+default, most 100) or `timeoutSec` seconds (120, most 180), or when one of its steps fails. Without
+`until` it runs `times` times. It cannot hold a `screenshot` or another `repeat`. To follow a mob
+until it is gone:
+
+```json
+{ "repeat": {
+  "steps": [{ "command": "tp @a @e[type=cow,c=1]" }, { "wait": 5 }],
+  "until": { "command": "testfor @e[type=cow]", "expect": { "count": 0 } }
+} }
+```
 
 While a sequence runs, bedmcp's pack keeps a journal of the world from the Script API events (spawn,
 remove, die, hurt with cause and attacker, hit, pickup, drop, effect, entity triggers, join/leave,
 block break/place/interact, item use, chat, scriptevent), the positions of `track`ed entities and the
 TPS. Each step returns the events that happened during it; the end gives the TPS and tick times over
-the run, the server's errors, and the video. `world_events` uses the same journal by hand.
+the run, the server's errors, and the video. `world_events` uses the same journal by hand. The journal and bots need the Beta APIs experiment in
+the test world; without it the result says so and the steps still run.
 
 `profiler` runs BDS's script profiler (`script profiler start|stop`) and lists the functions that took
 the most CPU time (the runtime's own scheduler is marked idle).
@@ -287,6 +325,8 @@ bot is forgotten).
 
 ## Limits
 
+- A tool call answers after 210 seconds at most, because the Claude desktop app drops a call after 4
+  minutes. The answer says it timed out; the work may still be running, so check before calling again.
 - Windows only, and one game version at a time (Be.D.D.'s).
 - Bots have no screen (no forms, HUD), no player properties, and their entity taps may not raise
   `playerInteractWithEntity`. They cover server logic, not what a second player sees.
@@ -311,3 +351,20 @@ nlohmann/json and EnTT (MIT): see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.m
 
 Built on [Be.D.D.](https://github.com/LiteLDev/BeDD), [LeviLamina](https://github.com/LiteLDev/LeviLamina)
 and [LeviLauncher](https://github.com/LiteLDev/LeviLauncher) by LiteLDev. Not affiliated with Mojang or Microsoft.
+
+## Test feedback helpers
+
+- `close_screen` (tool and sequence step) closes a form, menu or chat, and does nothing on the normal game view.
+- `chat_read` (tool and step) opens the chat, reads its history (lines that already faded too) and closes it. It is on request, not automatic per step.
+- `sequence_last` returns the finished steps of the last sequence, also when that call was interrupted.
+- `blocks` (tool and step) reads block counts, matching positions and container items in a box without changing anything. The chunks must be loaded.
+- A `command` step that reports `success=false` is shown as `NOOP`. It does not fail the sequence.
+- `tp ... facing x y z` aims from the player's feet, not the eyes, so the camera pitch is off. To look
+  at something, `tp` without `facing`, then use the `look_at` step. It aims half a block above `[x, y, z]`,
+  which for whole numbers is a block's corner: `{"look_at": {"block": [x, y, z]}}` aims at the block itself.
+- `interact_block` aims from where the player lands after the teleport, and its first line says which
+  block the crosshair was on (`hit:` or `MISSED`).
+- `world_restore` without a name lists the snapshots newest first, with the time each was saved.
+- A `game_action` step does what the `game_action` tool does, e.g. `{ "game_action": "drop" }`.
+- `server_command` with `chat: true` also returns the chat lines the client got meanwhile (script messages do not reach the server log).
+- When the world journal is off, `sequence` says why once, not on every run.

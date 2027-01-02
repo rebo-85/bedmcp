@@ -12,7 +12,7 @@
 // stdout is the MCP channel: never print to it. Diagnostics go to stderr.
 
 import { execFile } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync, readdirSync, cpSync, mkdirSync, renameSync, statSync, symlinkSync, lstatSync, readlinkSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, cpSync, mkdirSync, renameSync, statSync, symlinkSync, lstatSync, readlinkSync, unlinkSync } from 'node:fs';
 import { safeRm, protectPaths } from './safefs.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +25,14 @@ import { resizeGameWindow, restoreGameWindow } from './window.mjs';
 import { inputCall, stopInput } from './input.mjs';
 import { installSkinMod, writeSkin } from './skin.mjs';
 import { cameraPath, followPath, mouseSteps } from './camera.mjs';
+import { sequenceReport, checkExpect } from './sequence-report.mjs';
+import { repeatSteps } from './repeat.mjs';
 import { createDebugger } from './debugger.mjs';
+import { limitCall, progress } from './limit.mjs';
+import { betaApis, withBetaApis } from './leveldat.mjs';
+import { expectedError, tidyLog } from './serverlog.mjs';
+import { blockTarget, hitReport } from './aim.mjs';
+import { datedSnapshots, savedAt } from './snapshots.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const expandEnv = (s) => (typeof s === 'string' ? s.replace(/%([^%]+)%/g, (_, k) => process.env[k] ?? `%${k}%`) : s);
@@ -47,11 +54,29 @@ const inside = (dir, root) => { const d = normPath(dir), r = normPath(root); ret
 // The project folder is CLAUDE_PROJECT_DIR when the host sets it, else the working directory.
 let PROJECT_DIR = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());
 let PROJECT_SET = false;
-const PROJECT_DIR_FROM = process.env.CLAUDE_PROJECT_DIR ? "CLAUDE_PROJECT_DIR" : "the working directory";
+let betaAsked = null; // the betaApis param, kept for the session; null: the project's "betaApis"
+let PROJECT_DIR_FROM = process.env.CLAUDE_PROJECT_DIR ? "CLAUDE_PROJECT_DIR" : "the working directory";
 const USER_DIR = expandEnv(process.env.BEDMCP_HOME || '%USERPROFILE%\\.bedmcp');
 const PROJECT_FILES = ['bedmcp.json', '.bedmcp.json'];
 const MACHINE_KEYS = ['bedd', 'beddHome', 'stateDir', 'slot', 'maxClients', 'slotIdleMinutes', 'exclusiveSignaling', 'worldMode', 'hotMod', 'bots', 'skins', 'language', 'graphics'];
 const CONFIG_SOURCES = [];
+
+// The desktop app starts MCP servers in C:\Windows\System32, which is no project. "defaultProject"
+// (machine config only) names the folder to use then; passing project still wins.
+const WINDOWS_DIR = process.env.SystemRoot || 'C:\\Windows';
+let DEFAULT_FROM = null; // the config file whose "defaultProject" this session started with
+let DEFAULT_BAD = null;  // why a "defaultProject" was not used
+if (!process.env.CLAUDE_PROJECT_DIR && inside(PROJECT_DIR, WINDOWS_DIR)) {
+  const envFile = process.env.BEDMCP_CONFIG ? resolve(process.env.BEDMCP_CONFIG) : null;
+  for (const f of envFile ? [envFile] : [join(USER_DIR, 'config.json'), join(here, '..', 'config.json')]) {
+    const named = existsSync(f) ? readJsonFile(f)?.defaultProject : undefined;
+    if (!named) continue;
+    const d = resolve(expandEnv(String(named)));
+    if (existsSync(d) && !inside(d, WINDOWS_DIR)) { PROJECT_DIR = d; DEFAULT_FROM = f; PROJECT_DIR_FROM = `"defaultProject" in ${f}`; }
+    else DEFAULT_BAD = `"defaultProject" in ${f} names ${d}, which is not a usable folder`;
+    break;
+  }
+}
 
 function findProjectFile(dir) {
   for (let d = dir; ; d = dirname(d)) {
@@ -74,6 +99,7 @@ function projectOf(layer, baseDir) {
     variants: legacy ? layer.server.variants : layer.variants,
     serverProperties: layer.serverProperties,
     graphics: layer.graphics,
+    betaApis: layer.betaApis,
   };
 }
 function loadConfig() {
@@ -108,7 +134,7 @@ function loadConfig() {
     if (fallback?.root && (env || inside(PROJECT_DIR, fallback.root) || samePath(PROJECT_DIR, join(here, '..')))) project = fallback;
   }
   project ??= { root: PROJECT_DIR };
-  return { ...machine, server: { ...machine.server, sourceDir: project.root, variants: project.variants }, build: project.build, resourcePacks: project.resourcePacks, behaviorPacks: project.behaviorPacks, world: project.world, serverProperties: project.serverProperties, graphics: project.graphics ?? machine.graphics };
+  return { ...machine, server: { ...machine.server, sourceDir: project.root, variants: project.variants }, build: project.build, resourcePacks: project.resourcePacks, behaviorPacks: project.behaviorPacks, world: project.world, serverProperties: project.serverProperties, graphics: project.graphics ?? machine.graphics, betaApis: project.betaApis };
 }
 let cfg, CONFIG_ERROR = null;
 try { cfg = loadConfig(); } catch (e) { CONFIG_ERROR = e.message; cfg = { server: { sourceDir: PROJECT_DIR } }; }
@@ -133,8 +159,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function run(cmd, args, opts = {}) {
   return new Promise((res) => {
-    execFile(cmd, args, { encoding: 'utf8', windowsHide: true, maxBuffer: 64 << 20, shell: opts.shell ?? false, cwd: opts.cwd, timeout: opts.timeout ?? 600000 },
+    const child = execFile(cmd, args, { encoding: 'utf8', windowsHide: true, maxBuffer: 64 << 20, shell: opts.shell ?? false, cwd: opts.cwd, timeout: opts.timeout ?? 600000 },
       (err, stdout, stderr) => res({ code: err ? (err.code ?? 1) : 0, stdout: stdout ?? '', stderr: stderr ?? '' }));
+    // A program the command started (the game, from BeDD.exe launch) can inherit the output pipes and
+    // keep them open while it runs: stop reading shortly after the command itself has exited.
+    child.on('exit', () => setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); }, 1000).unref());
   });
 }
 
@@ -143,7 +172,8 @@ async function bedd(args, timeout = 300000) {
   if (r.code !== 0) throw new Error(`BeDD.exe ${args.join(' ')} failed (${r.code}): ${(r.stderr || r.stdout).trim()}`);
   return r.stdout.trim();
 }
-const jsonOut = (out, open = '[', close = ']') => { const a = out.indexOf(open), b = out.lastIndexOf(close); return a < 0 ? null : JSON.parse(out.slice(a, b + 1)); };
+// A started game can write its log lines around the result: an object printed on its own lines wins.
+const jsonOut = (out, open = '[', close = ']') => { const block = open === '{' && out.match(/^\{\r?\n[\s\S]*?^\}/m)?.[0]; if (block) return JSON.parse(block); const a = out.indexOf(open), b = out.lastIndexOf(close); return a < 0 ? null : JSON.parse(out.slice(a, b + 1)); };
 
 const text = (t) => ({ content: [{ type: 'text', text: typeof t === 'string' ? t : JSON.stringify(t, null, 2) }] });
 const fail = (e) => ({ isError: true, content: [{ type: 'text', text: String(e?.message ?? e) }] });
@@ -177,9 +207,19 @@ function writeJson(f, o) {
 }
 const ago = (t) => `${Math.round((Date.now() - t) / 60000)} min ago`;
 
+// A name the owner can recognize in lists: the project folder, with the folder above its dot folder
+// when it sits in one (.agent/gbtest, .claude/worktrees/x). The desktop app's start folder says nothing.
+function chatName(dir) {
+  if (inside(dir, process.env.SystemRoot || 'C:\\Windows')) return 'chat without a project';
+  const parts = resolve(dir).split(/[\\/]+/).filter(Boolean);
+  const dot = parts.findIndex((p, i) => i > 0 && p.startsWith('.'));
+  return dot > 0 && dot < parts.length - 1 ? `${parts[dot - 1]}/${parts.at(-1)}` : parts.at(-1);
+}
+
 const me = {
   pid: ME,
-  name: `${basename(process.cwd())}#${ME}`,
+  name: `${chatName(SOURCE_DIR)}#${ME}`,
+  named: false, // true once server_sessions gave this chat its own name
   activity: '',
   cwd: process.cwd(),
   startedAt: Date.now(),
@@ -312,7 +352,10 @@ async function srv() {
 // every server start. Line numbers are the seq numbers of server_logs.
 function readLog(dir) {
   let raw = '';
-  try { raw = readFileSync(join(dir, cfg.server.log ?? 'logs\\latest.log'), 'utf8'); } catch { return []; }
+  // console.log has each line at once; latest.log is buffered and can lag by many seconds.
+  for (const file of cfg.server.log ? [cfg.server.log] : ['logs\\console.log', 'logs\\latest.log']) {
+    try { raw = readFileSync(join(dir, file), 'utf8'); break; } catch { /* not there: try the next */ }
+  }
   return raw.split(/\r?\n/).map((l) => l.replace(/\x1b\[[0-9;]*m/g, '')).filter((l) => l.trim()).map((line, i) => ({ seq: i + 1, line }));
 }
 
@@ -467,18 +510,22 @@ guardProject();
 function applyProject(dir) {
   const d = resolve(expandEnv(dir));
   if (!existsSync(d)) throw new Error(`project folder ${d} does not exist`);
-  if (samePath(d, PROJECT_DIR)) return null;
+  if (samePath(d, PROJECT_DIR)) { PROJECT_SET = true; return null; }
   const prev = PROJECT_DIR;
   PROJECT_DIR = d;
   let next;
   try { next = loadConfig(); } catch (e) { PROJECT_DIR = prev; loadConfig(); throw new Error(`project ${d}: ${e.message}`); }
   takeProjectConfig(next);
-  me.project = SOURCE_DIR; PROJECT_SET = true; saveMe();
+  me.project = SOURCE_DIR; PROJECT_SET = true; betaAsked = null;
+  if (!me.named) me.name = `${chatName(SOURCE_DIR)}#${ME}`;
+  saveMe();
+  // Only named in the error of a later restart, never reused silently: another chat may work on another project.
+  try { writeJson(join(STATE, 'last-project.json'), { project: SOURCE_DIR }); } catch (e) { log('state:', e.message); }
   return `project switched to ${SOURCE_DIR} (config: ${CONFIG_SOURCES.at(-1) ?? 'found by looking'})`;
 }
 // The project part of a fresh config (the machine part stays as the MCP started with it).
 function takeProjectConfig(next) {
-  cfg = { ...cfg, server: { ...cfg.server, sourceDir: next.server.sourceDir, variants: next.server.variants }, build: next.build, resourcePacks: next.resourcePacks, behaviorPacks: next.behaviorPacks, world: next.world, serverProperties: next.serverProperties, graphics: next.graphics };
+  cfg = { ...cfg, server: { ...cfg.server, sourceDir: next.server.sourceDir, variants: next.server.variants }, build: next.build, resourcePacks: next.resourcePacks, behaviorPacks: next.behaviorPacks, world: next.world, serverProperties: next.serverProperties, graphics: next.graphics, betaApis: next.betaApis };
   CONFIG_ERROR = null;
   SOURCE_DIR = resolve(expandEnv(cfg.server.sourceDir ?? PROJECT_DIR));
   VARIANTS = cfg.server.variants && Object.keys(cfg.server.variants).length ? cfg.server.variants : null;
@@ -539,10 +586,32 @@ function enableVariantPacks(s) {
     const h = readManifest(d)?.header;
     if (!h?.uuid) { log(`variant pack ${d}: no manifest`); continue; }
     list = [{ pack_id: h.uuid, version: h.version }, ...list.filter((p) => p.pack_id !== h.uuid)];
-    on.unshift(`${h.name ?? basename(d)} ${h.version.join('.')}`);
+    on.unshift(`${packName(d, h)} ${h.version.join('.')}`);
   }
   writeFileSync(f, JSON.stringify(list, null, 4));
   return on.length ? `variant packs first in the world copy: ${on.join(', ')}` : null;
+}
+
+// A manifest name such as "pack.name" is a key: the name players see is in the pack's texts.
+function packName(dir, header) {
+  const name = header?.name ?? basename(dir);
+  try {
+    const line = readFileSync(join(dir, 'texts', 'en_US.lang'), 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).find((l) => l.startsWith(`${name}=`));
+    return line?.slice(name.length + 1).split('\t#')[0].trim() || name;
+  } catch { return name; }
+}
+
+const wantsBeta = () => betaAsked ?? cfg.betaApis === true;
+// Beta APIs on in this server's world copy, so the bot pack loads. Never in the project's own world.
+function enableBetaApis(s) {
+  const world = join(s.dir, 'worlds', levelName(s.dir));
+  const own = worldSource()?.src;
+  if (samePath(SOURCE_DIR, s.dir) || (own && samePath(own, world))) throw new Error('betaApis: this server runs the project\'s own world, not a copy, so bedmcp does not change it. Turn Beta APIs on in the world yourself.');
+  const file = join(world, 'level.dat');
+  if (!existsSync(file)) return 'Beta APIs not turned on: the world copy has no level.dat';
+  if (betaApis(world)) return null;
+  writeFileSync(file, withBetaApis(readFileSync(file)));
+  return 'Beta APIs turned on in the world copy (the project\'s world is unchanged)';
 }
 
 // Packs layout: the world copy lists the project's packs (uuid and current version), so they run.
@@ -558,7 +627,7 @@ function enablePacks(s) {
       const h = readManifest(d)?.header;
       if (!h?.uuid) continue;
       list = [{ pack_id: h.uuid, version: h.version }, ...list.filter((p) => p.pack_id !== h.uuid)];
-      on.push(h.name ?? basename(d));
+      on.push(`${packName(d, h)} (${kind})`);
     }
     if (list.length) writeFileSync(f, JSON.stringify(list, null, 4));
   }
@@ -643,7 +712,9 @@ function syncLevel(s, { replace = false, fresh = false, userUp = [] } = {}) {
   if (SOURCE_DIR === s.dir) return notes.join('; ') || null;
   // config/ (script module permissions and variables): always the project's.
   const cfgSrc = join(SOURCE_DIR, 'config');
-  if (existsSync(cfgSrc)) cpSync(cfgSrc, join(s.dir, 'config'), { recursive: true, force: true });
+  if (existsSync(cfgSrc)) {
+    try { cpSync(cfgSrc, join(s.dir, 'config'), { recursive: true, force: true }); } catch (e) { throw new Error(`could not copy ${cfgSrc} to the test server: ${e.message}`); }
+  }
   // Then the variant's files over it (JSON merged into the project's), only in this server's copy.
   if (vr) {
     for (const [rel, val] of Object.entries(vr.config ?? {})) {
@@ -720,13 +791,19 @@ async function strayServers(dir) {
   return r.stdout.split(/\r?\n/).map((l) => l.trim().split('|')).filter(([pid, path]) => pid && path && dirname(path).toLowerCase() === d).map(([pid]) => pid);
 }
 
+// The client that last joined this session's server (pid): see dev_cycle.
+let joinedPid = null;
+
 // Started by Be.D.D. ("server start"): a hidden BeDD.exe owns its console, so the server outlives
 // the MCP; it is reached through its WebSocket (command op) and its log file.
 async function serverStart({ timeoutMs = 180000 } = {}) {
   const s = await srv();
   return withLock(`server-${s.name}`, async () => {
     const up = await runningServer();
-    if (up) return { alreadyRunning: true, server: s.name, pid: up.pid, world: levelName(s.dir) };
+    if (up) {
+      const off = wantsBeta() && betaApis(join(s.dir, 'worlds', levelName(s.dir))) === false;
+      return { alreadyRunning: true, server: s.name, pid: up.pid, world: levelName(s.dir), ...(off ? { note: 'betaApis: the server already runs with Beta APIs off; server_restart turns it on' } : {}) };
+    }
     const created = await ensureServer(s);
     const stray = await strayServers(s.dir);
     if (stray.length) throw new Error(`a bedrock_server of ${s.dir} runs (pid ${stray.join(', ')}) but Be.D.D. does not list it as running; it may still be starting or stopping. Wait and retry. This MCP never kills a server.`);
@@ -737,7 +814,9 @@ async function serverStart({ timeoutMs = 180000 } = {}) {
     if (existsSync(corrupted)) throw new Error(`the world is marked corrupted (${corrupted}): ${readFileSync(corrupted, 'utf8').trim()}. Restore it (bedmcp\\backups, or world_import from the project) before starting.`);
     const backup = /copied fresh/.test(synced ?? '') ? null : backupWorld(s);
     const packsOn = [enablePacks(s), enableVariantPacks(s)].filter(Boolean).join('; ') || null;
+    const beta = wantsBeta() ? enableBetaApis(s) : null;
     try { installBotPack(s); } catch (e) { log('bot pack:', e.message); }
+    try { installInspectPack(s); } catch (e) { log('inspect pack:', e.message); }
     // Never into the project itself (like the bot pack); off with "skins": false.
     if (cfg.skins !== false && !samePath(SOURCE_DIR, s.dir)) { try { installSkinMod(s.dir); } catch (e) { log('skin mod:', e.message); } }
     const out = await bedd(['server', 'start', s.name, '--json', '--timeout', String(Math.round(timeoutMs / 1000))], timeoutMs + 30000);
@@ -746,8 +825,8 @@ async function serverStart({ timeoutMs = 180000 } = {}) {
     const end = Date.now() + 60000;
     let lines = readLog(s.dir);
     while (!lines.some((l) => SERVER_READY.test(l.line)) && Date.now() < end) { await sleep(500); lines = readLog(s.dir); }
-    const errors = lines.map((l) => l.line).filter((l) => /ERROR|\[Scripting\].*(error|Error)|Exception/.test(l));
-    return { server: s.name, pid: info.pid, port: s.port, ready: lines.some((l) => SERVER_READY.test(l.line)), dir: s.dir, world: levelName(s.dir), created, synced: [synced, packsOn].filter(Boolean).join('; ') || null, backup, errors: errors.slice(-40) };
+    const errors = lines.map((l) => l.line).filter((l) => /ERROR|\[Scripting\].*(error|Error)|Exception/.test(l) && !expectedError(l));
+    return { server: s.name, pid: info.pid, port: s.port, ready: lines.some((l) => SERVER_READY.test(l.line)), dir: s.dir, world: levelName(s.dir), created, synced: [synced, packsOn, beta].filter(Boolean).join('; ') || null, backup, errors: errors.slice(-40) };
   });
 }
 
@@ -771,6 +850,53 @@ function installBotPack(s) {
   return 'bot pack installed';
 }
 
+// inspectpack/ (entity details): stable Script API, so it also runs in worlds without Beta APIs.
+function installInspectPack(s) {
+  if (resolve(SOURCE_DIR).toLowerCase() === resolve(s.dir).toLowerCase()) return;
+  const source = join(here, '..', 'inspectpack');
+  const { header } = readJson(join(source, 'manifest.json'));
+  const dst = join(s.dir, 'behavior_packs', 'bedmcp_inspect');
+  safeRm(dst);
+  cpSync(source, dst, { recursive: true });
+  const listFile = join(s.dir, 'worlds', levelName(s.dir), 'world_behavior_packs.json');
+  if (!existsSync(dirname(listFile))) return;
+  const list = (readJson(listFile) ?? []).filter((p) => p.pack_id !== header.uuid);
+  list.push({ pack_id: header.uuid, version: header.version });
+  writeFileSync(listFile, JSON.stringify(list, null, 4));
+}
+
+async function entityDetails(selector, player) {
+  const s = await srv();
+  const nonce = `n${Date.now()}`;
+  const from = readLog(s.dir).length;
+  const sent = await serverCommand(`execute as ${await target(player)} at @s as ${selector} run scriptevent bedmcp:inspect ${nonce}`, { waitMs: 2500 });
+  await sleep(500);
+  const rows = readLog(s.dir).slice(from).map((l) => l.line.split(`bedmcp-inspect ${nonce} `)[1]).filter(Boolean);
+  if (rows.length) return `${rows.length} entities${rows.length > 50 ? ', first 50' : ''}\n${rows.slice(0, 50).join('\n')}`;
+  return `no details. ${sent}\nIf the selector matches something, the inspect pack is not loaded: restart the server (server_restart).`;
+}
+
+// Read-only: blocks and container contents in a box, through the inspect pack.
+async function readBlocks({ from, to, type, dimension } = {}) {
+  if (!from) throw new Error('blocks needs from: [x, y, z] (and to, for a box)');
+  const s = await srv();
+  const nonce = Math.random().toString(36).slice(2, 10);
+  const start = readLog(s.dir).length;
+  const sent = await serverCommand(`scriptevent bedmcp:blocks ${nonce} ${dimension ?? 'overworld'} ${[...from, ...(to ?? from)].map(Math.floor).join(' ')} ${type ?? ''}`, { waitMs: 2500 });
+  await sleep(500);
+  const row = readLog(s.dir).slice(start).map((l) => l.line.split(`bedmcp-blocks ${nonce} `)[1]).find(Boolean);
+  return row ?? `no answer. ${sent}\nThe inspect pack may be old or not loaded: restart the server (server_restart).`;
+}
+// What this session's player has under the crosshair, through the inspect pack; null without an answer.
+async function viewHit() {
+  const s = await srv();
+  const nonce = `n${Date.now()}`;
+  const from = readLog(s.dir).length;
+  await serverCommand(`execute as ${await target()} at @s run scriptevent bedmcp:view ${nonce}`, { waitMs: 1500 });
+  await sleep(500);
+  const row = readLog(s.dir).slice(from).map((l) => l.line.split(`bedmcp-view ${nonce} `)[1]).find(Boolean);
+  try { return row ? JSON.parse(row) : null; } catch { return null; }
+}
 const pidAlive = async (pid) => (await run('tasklist', ['/FI', `PID eq ${pid}`, '/NH'])).stdout.includes(String(pid));
 
 // Only ever the "stop" command: killing BDS mid-write corrupts the LevelDB world. (BeDD.exe
@@ -928,7 +1054,15 @@ async function screenshotContent(opts = {}) {
   return { type: 'image', data: shot.data, mimeType: shot.format === 'png' ? 'image/png' : 'image/jpeg' };
 }
 
-async function worldState() { return call('world'); }
+// Be.D.D. reports the eye 0.1 too high on x, y and z (compared with the server's querytarget on
+// 2027-01-02 at several places and rotations), which would throw every aim off.
+const EYE_SKEW = 0.1;
+async function worldState() {
+  const w = await call('world');
+  const e = w?.player?.eye;
+  if (e) w.player.eye = { x: e.x - EYE_SKEW, y: e.y - EYE_SKEW, z: e.z - EYE_SKEW };
+  return w;
+}
 
 // Be.D.D.'s slot op sometimes times out ("did not select the slot") although the number key works
 // (seen 2026-11-26 while recording): fall back to the key and check the selected slot.
@@ -1246,6 +1380,7 @@ async function joinServer({ host, port, timeoutMs = 120000 } = {}) {
     for (let i = 0; i < 20 && !fresh.length; i++) { const now = await onlinePlayers(); fresh = now.filter((n) => !before.has(n)); if (!fresh.length) await sleep(500); }
     if (fresh.length === 1) { me.player = fresh[0]; saveMe(); }
   }
+  if (own) joinedPid = (await findGame())?.pid ?? null;
   return { ...result, server: own ? me.server : `${host}:${port}`, acceptedPackDownload: accepted > 0, player: me.player };
 }
 
@@ -1300,7 +1435,7 @@ mcp.server.setNotificationHandler(RootsListChangedNotificationSchema, async () =
 // Tools that read the project take an optional `project` folder: it switches this session to it
 // (kept for the session). The switch stops this session's server, which served the old project.
 const RELOAD_CONFIG = new Set(['build_packs', 'dev_cycle', 'server_start', 'server_restart']);
-const PROJECT_TOOLS = new Set(['setup_check', 'server_sessions', 'build_packs', 'dev_cycle', 'server_start', 'server_restart', 'world_import', 'pack_sync']);
+const PROJECT_TOOLS = new Set(['setup_check', 'server_sessions', 'build_packs', 'dev_cycle', 'server_start', 'server_restart', 'world_import', 'world_snapshot', 'world_restore', 'pack_sync']);
 const projectArg = { project: z.string().optional().describe('the project folder to build and test, kept for the session. Pass it when this session works in another folder than the one bedmcp started in (a git worktree, another add-on): bedmcp reads its folder once at start. Switching stops this session\'s server.') };
 async function useProject(p) {
   const note = applyProject(p);
@@ -1310,22 +1445,33 @@ async function useProject(p) {
   await serverStop();
   return `${note}; this session's server was stopped (it served the previous project)`;
 }
+// The desktop app starts MCP servers in C:\Windows\System32. With no project named anywhere, that
+// folder would count as the project, and server_start would copy the Windows registry's "config".
+const NEEDS_PROJECT = new Set(['build_packs', 'dev_cycle', 'server_start', 'server_restart', 'world_import', 'pack_sync']);
+function noProject() {
+  if (PROJECT_SET || !inside(SOURCE_DIR, WINDOWS_DIR)) return null;
+  const last = readJson(join(STATE, 'last-project.json'))?.project;
+  return `bedmcp does not know which project to use: none was passed since it started, and it started in ${SOURCE_DIR}. Pass project:"<folder>"${last ? ` (last used: ${last})` : ''}.${DEFAULT_BAD ? ` ${DEFAULT_BAD}.` : ''}`;
+}
 // Other live sessions on the same project folder: they share its packs, so a build here changes theirs.
 const sharingSessions = () => sessions().filter((x) => x.pid !== ME && x.project && samePath(x.project, SOURCE_DIR));
-const reg = (name, description, shape, fn) => mcp.tool(name, description, PROJECT_TOOLS.has(name) ? { ...shape, ...projectArg } : shape, async (args) => {
+const reg = (name, description, shape, fn) => mcp.tool(name, description, PROJECT_TOOLS.has(name) ? { ...shape, ...projectArg } : shape, (args) => limitCall(name, async () => {
   Object.assign(me, { lastSeen: Date.now(), lastTool: name }); saveMe();
   let switched = null;
   if (args?.project) { try { switched = await useProject(args.project); } catch (e) { return fail(e); } }
   // Edits to bedmcp.json made after the chat started apply to the next build and server start.
   if (!switched && RELOAD_CONFIG.has(name) && !CONFIG_ERROR) switched = reloadProjectConfig();
+  const lost = NEEDS_PROJECT.has(name) && !CONFIG_ERROR && noProject();
+  if (lost) return fail(lost);
   if (CONFIG_ERROR && name !== 'setup_check') return fail(`bedmcp config error: ${CONFIG_ERROR}. Fix it, then reconnect the MCP (setup_check shows what bedmcp sees).`);
   try {
     const r = await fn(args ?? {});
     if (switched && r?.content) r.content.unshift({ type: 'text', text: switched });
+    else if (DEFAULT_FROM && !PROJECT_SET && NEEDS_PROJECT.has(name) && r?.content) r.content.unshift({ type: 'text', text: `project ${SOURCE_DIR} (the "defaultProject" in ${DEFAULT_FROM}; pass project:"<folder>" to use another)` });
     if (slotNote && r?.content) { r.content.unshift({ type: 'text', text: slotNote }); slotNote = null; }
     return r;
   } catch (e) { return fail(e); }
-});
+}));
 const num = z.number();
 // Only in a project with variants (config server.variants): which one this session tests.
 const variantArg = VARIANTS ? {
@@ -1364,6 +1510,8 @@ async function setupCheck() {
   const tpl = existsSync(join(TEMPLATE_DIR, 'server.properties'));
   add(true, 'test server', tpl ? `${BASE_NAME} at ${TEMPLATE_DIR} (slot ${BASE_SLOT}, port ${BASE_PORT})` : `${BASE_NAME} not made yet: the first server_start or dev_cycle runs "BeDD.exe server init ${BASE_NAME}" (downloads BDS + LeviLamina, several minutes)`);
   const main = mainWorktree(SOURCE_DIR);
+  const lost = noProject();
+  if (lost) add(false, 'project', lost, 'pass project:"<folder>"');
   add(true, 'project folder', `${SOURCE_DIR} (${PROJECT_SET ? 'set with the project param' : `from ${PROJECT_DIR_FROM}, read once when bedmcp started`})${main ? `; a git worktree of ${main}: its own packs and builds, separate from the main folder's` : ''}. Working in another folder now (a worktree, a moved session)? Pass project:"<folder>" to dev_cycle / build_packs / setup_check.`);
   const roots = await clientRoots();
   if (roots.length && !roots.some((r) => inside(r, SOURCE_DIR) || inside(SOURCE_DIR, r))) add(false, 'session folder', `the session works in ${roots.join(', ')}, but bedmcp tests ${SOURCE_DIR}`, `pass project:"${roots[0]}" (or the folder you mean) to switch`);
@@ -1377,18 +1525,25 @@ async function setupCheck() {
   add(true, 'build steps', (cfg.build ?? []).map((b) => [b.cmd, ...(b.args ?? [])].join(' ')).join(' && ') || 'none (build_packs and dev_cycle only reload)');
   if (VARIANTS) add(true, 'variants', Object.entries(VARIANTS).map(([k, v]) => `${k}: ${variantWorld(v)}`).join('; '));
   add(true, 'hot mod', cfg.hotMod === false ? 'off' : existsSync(join(HOT_BUILD, 'BedmcpHot.dll')) ? 'BedmcpHot ready (LeviLamina 26.60.x)' : 'not built: rejoins take ~4 s longer');
-  add(true, 'bots', cfg.bots === false ? 'off' : 'on (needs the Beta APIs experiment in the world)');
+  const beta = worldOk ? betaApis(ws.src) : null;
+  add(true, 'bots', cfg.bots === false ? 'off' : beta ? 'on (Beta APIs is on in this world)' : wantsBeta() ? 'on (betaApis turns Beta APIs on in the server\'s copy of the world when the server starts)' : beta === false ? 'unavailable in this world: Beta APIs is off (the event journal is off too). The other tools work; pass betaApis:true to server_start or dev_cycle to turn it on in the server\'s copy of the world.' : 'on (needs the Beta APIs experiment in the world)');
   return { project: SOURCE_DIR, projectDir: PROJECT_DIR, ready: checks.every((c) => c.ok), checks };
 }
 reg('setup_check', 'Check that bedmcp can run here: Node, Be.D.D., the Minecraft instance, the test server, and what it found in this project (world, packs, build steps, variants), with the fix for anything missing. Cheap; changes nothing. Run it first in a new project or when a tool says something is missing.', {}, async () => text(await setupCheck()));
 
 // --- sessions
-reg('server_sessions', 'This session\'s slot and server, and the other Claude sessions that use bedmcp right now (each has its own client and server). Optionally name this session and say what it is testing.', {
+// players: everyone on this session's server; testClient: the one that is this session's own game
+// (null while it is not there, or not yet known).
+async function serverPlayers(up) {
+  const players = up ? await onlinePlayers() : [];
+  return { players, testClient: players.includes(me.player) ? me.player : null };
+}
+reg('server_sessions', 'This session\'s slot and server, and the other Claude sessions that use bedmcp right now (each has its own client and server). myServer.testClient names which of the players is this session\'s own game. Optionally name this session and say what it is testing.', {
   name: z.string().optional().describe('a short name for this session, e.g. "shop UI"'),
   activity: z.string().optional().describe('what this session is doing, e.g. "testing the shop form"'),
   ...(VARIANTS ? { variant: variantArg.variant.describe('pick the project variant for this session (takes effect at the next server start or dev_cycle)') } : {}),
 }, async ({ name, activity, variant: v }) => {
-  if (name) me.name = `${name}#${ME}`;
+  if (name) { me.name = `${name}#${ME}`; me.named = true; }
   if (activity !== undefined) me.activity = activity;
   setVariant(v);
   const s = await srv();
@@ -1398,35 +1553,71 @@ reg('server_sessions', 'This session\'s slot and server, and the other Claude se
     me: describe(me),
     variant: variantNote(),
     ...(up && variantChanged(s) ? { note: 'the server runs another variant: the next dev_cycle (or server_restart) switches it' } : {}),
-    myServer: { name: s.name, dir: s.dir, port: s.port, running: !!up, pid: up?.pid, players: up ? await onlinePlayers() : [] },
+    myServer: { name: s.name, dir: s.dir, port: s.port, running: !!up, pid: up?.pid, ...await serverPlayers(up) },
     others: sessions().filter((x) => x.pid !== ME).map(describe),
   });
 });
 
 // --- server
-reg('server_start', 'Start this session\'s test server (created on first use as a copy of the base server, with its own copy of the project\'s world). Does nothing when it already runs (unless it runs another variant). Optionally build the packs first.', { build: z.boolean().optional(), ...variantArg }, async ({ build, variant: v }) => {
+const betaArg = { betaApis: z.boolean().optional().describe('turn the Beta APIs experiment on in the server\'s copy of the world (never the project\'s world), so bots and world_events work. Applies when the server starts; kept for the session (default: "betaApis" in bedmcp.json, else off). Players may run without it, so also test with it off.') };
+const setBeta = (v) => { if (v !== undefined) betaAsked = v; };
+reg('server_start', 'Start this session\'s test server (created on first use as a copy of the base server, with its own copy of the project\'s world). Does nothing when it already runs (unless it runs another variant). Optionally build the packs first.', { build: z.boolean().optional(), ...variantArg, ...betaArg }, async ({ build, variant: v, betaApis: beta }) => {
+  setBeta(beta);
   const switched = await applyVariant(v);
   const b = build ? await runBuild() : null;
   return text({ build: b, variant: variantNote(), switched, ...(await serverStart()) });
 });
 reg('server_stop', 'Stop this session\'s server cleanly ("stop" command; waits up to 2 min; never kills).', {}, async () => text(await serverStop()));
-reg('server_restart', 'Stop and start this session\'s server, optionally building the packs in between. Leaves the world first; does NOT rejoin (use dev_cycle for the full loop: the client must restart too).', { build: z.boolean().optional(), ...variantArg }, async ({ build, variant: v }) => {
+reg('server_restart', 'Stop and start this session\'s server, optionally building the packs in between. Leaves the world first; does NOT rejoin (use dev_cycle for the full loop: the client must restart too).', { build: z.boolean().optional(), ...variantArg, ...betaArg }, async ({ build, variant: v, betaApis: beta }) => {
+  setBeta(beta);
   setVariant(v);
   try { await leave(); } catch {}
   await serverStop();
   const b = build ? await runBuild() : null;
   return text({ build: b, variant: variantNote(), ...(await serverStart()) });
 });
-reg('server_command', 'Run a command on this session\'s server (as the server, full permissions) and return its output. Use "execute as <player> at @s run ..." to act as the player. Examples: "tp Steve 0 80 0", "querytarget @e[type=zombie,r=20]" (JSON with positions), "scriptevent ns:id msg", "reload" (scripts and functions).', { command: z.string(), waitMs: num.optional().describe('max ms to wait (default 2000)'), scriptLogs: z.boolean().optional().describe('also return [Scripting] log lines printed meanwhile') }, async ({ command, waitMs, scriptLogs }) => text(await serverCommand(command, { waitMs, scriptLogs })));
-reg('server_logs', 'Read this session\'s server log (logs/latest.log: the whole console, script logs included; it starts anew at every server start). Last N lines, optional regex filter, or only lines after a seq number (line number).', { lines: num.optional(), filter: z.string().optional(), sinceSeq: num.optional() }, async ({ lines = 80, filter, sinceSeq }) => {
+reg('server_command', 'Run a command on this session\'s server (as the server, full permissions) and return its output. Use "execute as <player> at @s run ..." to act as the player. Examples: "tp Steve 0 80 0", "querytarget @e[type=zombie,r=20]" (JSON with positions), "scriptevent ns:id msg", "reload" (scripts and functions). "tp ... facing x y z" aims from the player\'s feet, not the eyes, so the camera pitch is off (a block just below eye height reads as above): to look at something, tp without facing, then use the sequence step look_at.', { command: z.string(), waitMs: num.optional().describe('max ms to wait (default 2000)'), scriptLogs: z.boolean().optional().describe('also return [Scripting] log lines printed meanwhile'), chat: z.boolean().optional().describe('also return the chat lines this session\'s client got meanwhile, e.g. a script\'s sendMessage (opens the chat before and after; needs the client in the world with no screen open)') }, async ({ command, waitMs, scriptLogs, chat }) => text(await (chat ? commandWithChat : serverCommand)(command, { waitMs, scriptLogs })));
+reg('server_logs', 'Read this session\'s server log (logs/console.log: the whole console, script logs included; it starts anew at every server start). Last N lines, optional regex filter, or only lines after a seq number (line number). bedmcp\'s own long answers (blocks, entity details, bot replies) are left out.', { lines: num.optional(), filter: z.string().optional(), sinceSeq: num.optional(), raw: z.boolean().optional().describe('show every line, bedmcp\'s own answers too') }, async ({ lines = 80, filter, sinceSeq, raw }) => {
   const s = await srv();
   let l = readLog(s.dir);
   const last = l.length;
   if (sinceSeq !== undefined) l = l.filter((x) => x.seq > sinceSeq);
   if (filter) { const re = new RegExp(filter, 'i'); l = l.filter((x) => re.test(x.line)); }
-  l = l.slice(-lines);
+  const { shown, hidden } = raw ? { shown: l, hidden: 0 } : tidyLog(l);
+  l = shown.slice(-lines);
   const up = await runningServer().catch(() => null);
-  return text(`server=${s.name} running=${!!up} lastSeq=${last} players=${up ? (await onlinePlayers()).join(', ') || '-' : '-'}\n` + l.map((x) => `${x.seq}| ${x.line}`).join('\n'));
+  const left = hidden ? ` hidden=${hidden} (bedmcp's own answers; raw:true shows them)` : '';
+  return text(`server=${s.name} running=${!!up} lastSeq=${last} players=${up ? (await onlinePlayers()).join(', ') || '-' : '-'}${left}\n` + l.map((x) => `${x.seq}| ${x.line}`).join('\n'));
+});
+reg('wait_until', 'Wait until something happens on this session\'s server, instead of sleeping and checking again. With "command": run it again and again until it succeeds, or until its output matches "match" (e.g. command "testfor @e[type=item,r=5,x=0,y=80,z=0]"). Without "command": wait for a NEW server log line that matches "match" (script console logs are in the log; chat, say messages and command output are not). Needs no Beta APIs. For text on the client\'s screen use wait_for_screen.', {
+  command: z.string().optional(),
+  match: z.string().optional().describe('regular expression, not case sensitive'),
+  timeoutMs: num.optional().describe('default 30000, most 110000'),
+  everyMs: num.optional().describe('with command: pause between runs (default 1000, least 250)'),
+}, async ({ command, match, timeoutMs = 30000, everyMs = 1000 }) => {
+  if (!command && !match) return fail('wait_until: pass command, match, or both');
+  const re = match ? new RegExp(match, 'i') : null;
+  const s = await srv();
+  const started = Date.now();
+  const end = started + Math.min(timeoutMs, 110000);
+  let from = readLog(s.dir).length;
+  let last = '';
+  do {
+    if (command) {
+      last = await serverCommand(command, { waitMs: 1000 });
+      const [status, ...output] = last.split('\n');
+      if (re ? re.test(output.join('\n')) : status.startsWith('success=true')) return text(`after ${Date.now() - started} ms\n${last}`);
+    } else {
+      const log = readLog(s.dir);
+      if (log.length < from) from = 0; // the server restarted and began a new log
+      const hit = log.slice(from).find((l) => re.test(l.line));
+      if (hit) return text(`after ${Date.now() - started} ms\n${hit.seq}| ${hit.line}`);
+    }
+    await sleep(command ? Math.max(everyMs, 250) : 250);
+  } while (Date.now() < end);
+  return fail(command
+    ? `not met after ${Date.now() - started} ms. Last output:\n${last}`
+    : `no new log line matched in ${Date.now() - started} ms`);
 });
 reg('build_packs', 'Run the project build steps ("build" in bedmcp.json) in the project folder. Every session\'s server links to the project\'s dev packs, so other sessions get the build too (scripts on their next reload/restart).', {}, async () => text(await runBuild()));
 reg('world_import', 'Replace this session\'s server world with the project\'s current copy of it (level-name of the project). The server must be stopped; the replaced world is backed up first.', { ...variantArg }, async ({ variant: v }) => {
@@ -1437,6 +1628,60 @@ reg('world_import', 'Replace this session\'s server world with the project\'s cu
   if (userUp.length) throw new Error(USER_SERVER_MSG(userUp));
   await ensureServer(s);
   return text(syncLevel(s, { replace: true }) ?? 'nothing to import');
+});
+
+// Named copies of this server's world, so a test can put it back the way it was.
+async function worldPaths() {
+  const s = await srv();
+  const level = levelName(s.dir);
+  return { s, dst: join(s.dir, 'worlds', level), root: join(STATE, 'snapshots', `${s.name}-${level}`) };
+}
+async function stoppedWorld() {
+  const paths = await worldPaths();
+  if (await runningServer()) throw new Error('stop the server first (server_stop)');
+  return paths;
+}
+const snapshotName = z.string().regex(/^[A-Za-z0-9_-]{1,60}$/);
+const snapshotList = (root) => (existsSync(root) ? readdirSync(root).filter((d) => isWorld(join(root, d))) : []);
+const requireSnapshot = (root, name) => {
+  if (!isWorld(join(root, name))) throw new Error(`no snapshot ${name}; there are: ${snapshotList(root).join(', ') || 'none'}`);
+};
+// Puts a snapshot back as this session's server world; the server must be stopped.
+async function restoreSnapshot(name) {
+  const { s, dst, root } = await stoppedWorld();
+  return withLock(`server-${s.name}`, async () => {
+    requireSnapshot(root, name);
+    const backup = backupWorld(s);
+    if (existsSync(dst)) safeRm(dst);
+    cpSync(join(root, name), dst, { recursive: true });
+    const warning = cfg.server.freshWorldOnStart !== false ? 'server.freshWorldOnStart is on: the next server_start copies the project\'s world over this one' : null;
+    return { restored: name, saved: savedAt(root, name), backup, warning };
+  });
+}
+
+reg('world_snapshot', 'Save a named copy of this session\'s server world, to put back later with world_restore. The server must be stopped.', {
+  name: snapshotName,
+  overwrite: z.boolean().optional(),
+}, async ({ name, overwrite }) => {
+  const { s, dst, root } = await stoppedWorld();
+  return withLock(`server-${s.name}`, async () => {
+    if (!isWorld(dst)) throw new Error(`this server has no world yet (${dst}): start it once`);
+    const to = join(root, name);
+    if (existsSync(to)) {
+      if (!overwrite) throw new Error(`the snapshot ${name} exists (saved ${savedAt(root, name)}): pass overwrite=true to replace it`);
+      safeRm(to);
+    }
+    mkdirSync(root, { recursive: true });
+    cpSync(dst, to, { recursive: true });
+    return text({ saved: name, from: dst, snapshots: datedSnapshots(root, snapshotList(root)) });
+  });
+});
+reg('world_restore', 'Put a snapshot from world_snapshot back as this session\'s server world; the replaced world is backed up first. Without a name, lists the snapshots, newest first, with the time each was saved. The server must be stopped.', {
+  name: snapshotName.optional(),
+}, async ({ name }) => {
+  if (name) return text(await restoreSnapshot(name));
+  const { root } = await stoppedWorld();
+  return text({ snapshots: datedSnapshots(root, snapshotList(root)) });
 });
 
 // --- client lifecycle
@@ -1472,7 +1717,7 @@ reg('game_stop', 'Close this session\'s game client.', {}, async () => {
 reg('game_status', 'Is this session\'s client up, in a world, connected where, which screen is in front, player position and rotation; and this session\'s server.', {}, async () => {
   const s = await srv();
   const up = await runningServer().catch(() => null);
-  const server = { name: s.name, port: s.port, running: !!up, pid: up?.pid, players: up ? await onlinePlayers() : [] };
+  const server = { name: s.name, port: s.port, running: !!up, pid: up?.pid, ...await serverPlayers(up) };
   const g = await findGame();
   if (!g) return text({ running: false, slot: s.slot, server });
   const [world, conn] = await Promise.all([worldState(), call('join')]);
@@ -1492,16 +1737,37 @@ reg('game_join', 'Join a server (default: this session\'s server). Waits until i
       packs = `the client's global pack list changed${lp.changed ? ` (${lp.report.replace(/\n/g, '; ')})` : ' (pack_sync)'}: restarted the client before joining`;
     }
   }
-  const r = await joinServer(a);
+  // A join sent soon after a launch can fail once ("client could not connect"); a second one works.
+  let r, retried = null;
+  try { r = await joinServer(a); }
+  catch (e) {
+    if (!/join_failed|did not get|could not connect/.test(e.message)) throw e;
+    // The failure leaves a "Connection timed out" dialog ui_read cannot click: ESC closes it, ESC
+    // again goes from the Play screen to the title.
+    for (let i = 0; i < 4; i++) {
+      const v = await call('ui', { timeoutMs: 2000 }, 8000).catch(() => null);
+      if (/screen start_screen/.test(v?.view ?? '')) break;
+      await call('key', { key: 'ESC' });
+      await sleep(2000);
+    }
+    retried = `first join failed (${e.message.split('. ')[0]}): joined again`;
+    r = await joinServer(a);
+  }
   const world = await waitInLevel(30000);
   const skin = !a.host && !a.port ? await reapplySkin(world) : null;
-  return text({ ...(packs ? { packs } : {}), join: r, world, ...(skin ? { skin } : {}) });
+  return text({ ...(packs ? { packs } : {}), ...(retried ? { retried } : {}), join: r, world, ...(skin ? { skin } : {}) });
 });
-reg('session_stop', 'End this session\'s testing: close its game client and stop its server cleanly.', {}, async () => {
+reg('session_stop', 'End this session\'s testing: close its game client and stop its server cleanly. With restore, then puts that world_snapshot back (the replaced world is backed up first).', {
+  restore: snapshotName.optional().describe('a world_snapshot name to put back once the server is stopped. Checked first: an unknown name stops nothing.'),
+}, async ({ restore }) => {
+  if (restore) requireSnapshot((await worldPaths()).root, restore);
   await stopInput();
   const out = {};
   if (await findGame()) { await stopClient(); out.client = 'stopped'; } else out.client = 'not running';
   out.server = await serverStop();
+  if (restore) {
+    try { out.restore = await restoreSnapshot(restore); } catch (e) { throw new Error(`client and server are stopped, but ${restore} was NOT restored: ${e.message}`); }
+  }
   return text(out);
 });
 reg('game_leave', 'Leave the current world/server and wait for the title screen (a join sent earlier hangs). game_join then comes back with the resource packs re-read from disk.', {}, async () => text(await leave()));
@@ -1517,14 +1783,17 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
   restartServer: z.boolean().optional().describe('restart the server (default false). Needed for BP JSON changes only'),
   restartClient: z.boolean().optional().describe('restart the game client instead of leave + rejoin (default false)'),
   ...variantArg,
-}, async ({ build = true, restartServer = false, restartClient = false, variant: v }) => {
+  ...betaArg,
+}, async ({ build = true, restartServer = false, restartClient = false, variant: v, betaApis: beta }) => {
+  setBeta(beta);
   setVariant(v);
   const steps = [];
   const t0 = Date.now();
-  const stamp = (x) => steps.push(`${((Date.now() - t0) / 1000).toFixed(1)}s ${x}`);
+  const stamp = (x) => { progress(x); steps.push(`${((Date.now() - t0) / 1000).toFixed(1)}s ${x}`); };
   const startServer = async () => {
     const st = await serverStart(); stamp(`server ${st.alreadyRunning ? 'kept running' : 'started'}${st.created ? ` (${st.created})` : ''}${st.errors?.length ? ` with ${st.errors.length} error lines` : ''}`);
     if (st.errors?.length) steps.push(...st.errors.map((e) => `   ! ${e}`));
+    if (st.note) steps.push(st.note);
   };
   const freshClient = async () => {
     if (await findGame()) { await stopClient(); stamp('client stopped'); }
@@ -1545,6 +1814,9 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
     // A running client that saw the server restart cannot use that connection: restart it too.
     if (restartServer) restartClient = true;
     let running = await findGame();
+    // The same when the server was stopped by an earlier call (server_stop, world_restore): the
+    // join would only fail after ~90 s.
+    if (running && !wasUp && !restartClient && running.pid === joinedPid) { restartClient = true; stamp('the server stopped since this client joined it: restarting the client'); }
     if (running && restartClient) { await stopClient(); stamp('client stopped'); running = null; }
     if (wasUp && restartServer) { await serverStop(); stamp('server stopped'); }
     // Starting the server and launching the client are independent: side by side on a cold start.
@@ -1593,7 +1865,7 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
     const skin = await reapplySkin(w);
     if (skin) stamp(skin);
     await sleep(500);
-    const errs = readLog(s.dir).slice(fromSeq).filter((l) => /ERROR|error|Exception/.test(l.line)).map((l) => l.line);
+    const errs = readLog(s.dir).slice(fromSeq).filter((l) => /ERROR|error|Exception/.test(l.line) && !expectedError(l.line)).map((l) => l.line);
     if (errs.length) steps.push('server errors since join:', ...errs.slice(-30));
     return { content: [{ type: 'text', text: steps.join('\n') }, await screenshotContent()] };
   } catch (e) {
@@ -1602,7 +1874,16 @@ reg('dev_cycle', 'The test loop in one call on this session\'s own client and se
 });
 
 // --- seeing
-reg('screenshot', 'Screenshot of this session\'s game (works while the window is hidden). Returns an image.', { maxWidth: num.optional(), region: z.object({ x: num, y: num, w: num, h: num }).optional(), format: z.enum(['jpeg', 'png']).optional() }, async (a) => ({ content: [await screenshotContent(a)] }));
+reg('screenshot', 'Screenshot of this session\'s game (works while the window is hidden). Returns an image.', { maxWidth: num.optional(), region: z.object({ x: num, y: num, w: num, h: num }).optional(), format: z.enum(['jpeg', 'png']).optional(), hideHud: z.boolean().optional().describe('leave out the HUD, chat lines included (also hotbar, health, crosshair and hand): presses F1 before and after, so the HUD must be showing') }, async ({ hideHud, ...a }) => {
+  if (!hideHud) return { content: [await screenshotContent(a)] };
+  await call('key', { key: 'F1' });
+  try {
+    await sleep(250);
+    return { content: [await screenshotContent(a)] };
+  } finally {
+    await call('key', { key: 'F1' });
+  }
+});
 // --- video: screenshots in a loop, encoded by ffmpeg (src/record.mjs)
 // The recorder grabs frames on its own connection: a request that waits on the main one (a key
 // hold, a walk, a join) must not stall the capture (seen: separate key calls during record start
@@ -1719,6 +2000,52 @@ async function uiClickOnce(ref, button) {
   const r = await call('ui', { action: 'click', ref, ...(button ? { button } : {}) });
   return { changed: r.changed, target: r.target, screen: r.screen, view: r.view };
 }
+// The scroll view a control sits in (server forms mark it; Ore UI pages do not), and whether the
+// control's middle is inside it. A click on a clipped one is accepted by the game and hits nothing.
+function uiScrollView(byRef, node) {
+  let view = byRef.get(node?.parent);
+  while (view && !view.actions?.includes('scroll')) view = byRef.get(view.parent);
+  return view;
+}
+const uiOutside = (node, box) => {
+  const mid = node.bounds.y + node.bounds.h / 2;
+  return mid < box.bounds.y || mid > box.bounds.y + box.bounds.h;
+};
+async function uiClipped(ref, scope) {
+  const byRef = new Map((await uiNodes(scope)).map((n) => [n.ref, n]));
+  const node = byRef.get(ref);
+  const view = uiScrollView(byRef, node);
+  return !!(node?.bounds && view?.bounds && uiOutside(node, view));
+}
+// A control below or above what its list shows cannot be clicked ("occluded"). Scroll the nearest
+// ancestor that does not contain it until one does. Returns its ref, or null if scrolling cannot help.
+async function uiScrollIntoView(ref, scope) {
+  let was = null, lastY = null, still = 0;
+  // A form moves about 15 px per scroll whatever the notches, so a long list needs many steps.
+  for (let step = 0; step < 100; step++) {
+    const nodes = await uiNodes(scope);
+    const byRef = new Map(nodes.map((n) => [n.ref, n]));
+    const node = byRef.get(ref) ?? (was && nodes.find((n) => n.source?.path === was.path && n.name === was.name && n.text === was.text));
+    if (!node?.bounds) return null;
+    const mid = node.bounds.y + node.bounds.h / 2;
+    const view = uiScrollView(byRef, node);
+    let box = view ?? byRef.get(node.parent);
+    while (box && !(box.bounds && uiOutside(node, box))) box = view ? null : byRef.get(box.parent);
+    if (!box) return step ? node.ref : null;
+    still = node.bounds.y === lastY ? still + 1 : 0;
+    if (still === 3) return null; // scrolling moves nothing
+    lastY = node.bounds.y;
+    was = node.source?.path ? { path: node.source.path, name: node.name, text: node.text } : null;
+    ref = node.ref;
+    const off = mid - (box.bounds.y + box.bounds.h / 2);
+    // A form moves about 15 px per scroll whatever the notches, so send several before reading again.
+    const times = view ? Math.min(8, Math.max(1, Math.floor(Math.abs(off) / 20))) : 1;
+    const notches = view ? Math.sign(off) : Math.sign(off) * Math.max(1, Math.round(Math.abs(off) / 26));
+    for (let i = 0; i < times; i++) await call('ui', { action: 'scroll', ref: box.ref, notches });
+    await sleep(150);
+  }
+  return null;
+}
 async function uiClick({ ref, name, index = 0, button, scope }) {
   let lastError = null;
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -1739,8 +2066,22 @@ async function uiClick({ ref, name, index = 0, button, scope }) {
       }
     }
     try {
-      const r = await uiClickOnce(target, button);
-      return { ...(target !== ref ? { clicked: target, ...(ref ? { insteadOf: ref } : {}) } : {}), ...(attempt ? { attempts: attempt + 1 } : {}), ...r };
+      let scrolled = false;
+      if (await uiClipped(target, scope)) {
+        const inView = await uiScrollIntoView(target, scope);
+        if (!inView) throw new Error(`ui_click: '${target}' is outside its list and could not be scrolled into view`);
+        target = inView;
+        scrolled = true;
+      }
+      const r = await uiClickOnce(target, button).catch(async (e) => {
+        if (e?.reply?.code !== 'occluded') throw e;
+        const inView = await uiScrollIntoView(target, scope);
+        if (!inView) throw e;
+        target = inView;
+        scrolled = true;
+        return uiClickOnce(target, button);
+      });
+      return { ...(scrolled ? { scrolled } : {}), ...(target !== ref ? { clicked: target, ...(ref ? { insteadOf: ref } : {}) } : {}), ...(attempt ? { attempts: attempt + 1 } : {}), ...r };
     } catch (e) {
       if (!isStale(e)) throw e;
       lastError = e;
@@ -1749,13 +2090,29 @@ async function uiClick({ ref, name, index = 0, button, scope }) {
   }
   throw new Error(`${lastError?.message}: the screen changed on every try (5); it may be refreshed faster than a click`);
 }
-reg('ui_read', 'Read the screen in front as text: controls with refs like [e1]. Covers menus, forms of the server (action/modal forms), chat, inventory screens. The HUD of in-game play is not read: use screenshot for that.', { find: z.string().optional(), ref: z.string().optional(), scope: z.string().optional(), maxNodes: num.optional() }, async (a) => {
+async function uiType(a) {
+  const scroll = async () => {
+    const ref = await uiScrollIntoView(a.ref);
+    return ref && call('ui', { action: 'setText', ...a, ref });
+  };
+  if (await uiClipped(a.ref)) {
+    const r = await scroll();
+    if (!r) throw new Error(`ui_type: '${a.ref}' is outside its list and could not be scrolled into view`);
+    return r;
+  }
+  return call('ui', { action: 'setText', ...a }).catch(async (e) => {
+    const r = e?.reply?.code === 'occluded' && await scroll();
+    if (!r) throw e;
+    return r;
+  });
+}
+reg('ui_read', 'Read the screen in front as text: controls with refs like [e1]. Covers menus, forms of the server (action/modal forms), chat, inventory screens. In game it reads the HUD text too (chat lines still showing, title, subtitle, action bar, sidebar).', { find: z.string().optional(), ref: z.string().optional(), scope: z.string().optional(), maxNodes: num.optional() }, async (a) => {
   const r = await call('ui', a);
   // Where each ref sits, so a click on a ref of a screen sent again since can find the control.
   if (!a.ref) await uiNodes(a.scope).then(rememberUi, () => {});
   return text(r.view ?? r);
 });
-reg('ui_click', 'Click a control by its ref from ui_read, or by name + index (the n-th clickable control with that name or text, read just before the click: for screens a script sends again and again, e.g. chest_grid_item slots of a refreshed form). A ref that went stale is found again at the same place of the layout. Returns what changed.', {
+reg('ui_click', 'Click a control by its ref from ui_read (one out of view in a list is scrolled to first), or by name + index (the n-th clickable control with that name or text, read just before the click: for screens a script sends again and again, e.g. chest_grid_item slots of a refreshed form). A ref that went stale is found again at the same place of the layout. Returns what changed.', {
   ref: z.string().optional(),
   name: z.string().optional().describe('instead of ref: a control name (e.g. "chest_grid_item") or a piece of its text'),
   index: num.optional().describe('with name: which of the matching controls, 0-based in screen order (default 0)'),
@@ -1766,7 +2123,7 @@ reg('ui_click', 'Click a control by its ref from ui_read, or by name + index (th
   return text(await uiClick(a));
 });
 reg('ui_type', 'Type into a text box by ref (clears it first), optionally press Enter.', { ref: z.string(), text: z.string(), submit: z.boolean().optional() }, async (a) => {
-  const r = await call('ui', { action: 'setText', ...a });
+  const r = await uiType(a);
   return text({ changed: r.changed, target: r.target, screen: r.screen, view: r.view });
 });
 reg('ui_scroll', 'Scroll a control by ref (positive = down).', { ref: z.string(), notches: num.optional() }, async (a) => text(await call('ui', { action: 'scroll', ...a })));
@@ -1786,7 +2143,7 @@ reg('teleport', 'Teleport this session\'s player (server tp). Optional facing vi
   const rot = yaw !== undefined ? ` ${yaw} ${pitch ?? 0}` : '';
   return text(await serverCommand(`tp ${await target(player)} ${x} ${y} ${zz}${rot}`));
 });
-reg('interact_block', 'Use a block like a player would (right click): teleport next to it on the chosen side, aim at its centre and press "use". Opens stations, chests, shops; then ui_read shows the screen it opened.', {
+reg('interact_block', 'Use a block like a player would (right click): teleport next to it on the chosen side, aim at its centre from where the player lands and press "use". The first line says which block the crosshair was on, MISSED when it was not this one. Opens stations, chests, shops; then ui_read shows the screen it opened.', {
   x: num, y: num, z: num,
   side: z.enum(['north', 'south', 'east', 'west']).optional().describe('which side to stand on (default south = +z)'),
   distance: num.optional().describe('blocks from the block centre (default 2)'),
@@ -1795,18 +2152,23 @@ reg('interact_block', 'Use a block like a player would (right click): teleport n
   const dir = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] }[side];
   const c = { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5, z: Math.floor(zz) + 0.5 };
   const feet = { x: c.x + dir[0] * distance, y: Math.floor(y), z: c.z + dir[1] * distance };
-  const eye = { x: feet.x, y: feet.y + 1.62, z: feet.z };
-  const d = { x: c.x - eye.x, y: c.y - eye.y, z: c.z - eye.z };
-  const yaw = (Math.atan2(-d.x, d.z) * 180) / Math.PI;
-  const pitch = (-Math.atan2(d.y, Math.hypot(d.x, d.z)) * 180) / Math.PI;
-  const tp = await serverCommand(`tp ${await target()} ${feet.x} ${feet.y} ${feet.z} ${yaw.toFixed(1)} ${pitch.toFixed(1)}`, { waitMs: 1500 });
+  const planned = aim({ x: feet.x, y: feet.y + EYE, z: feet.z }, c);
+  const tp = await serverCommand(`tp ${await target()} ${feet.x} ${feet.y} ${feet.z} ${planned.yaw.toFixed(1)} ${planned.pitch.toFixed(1)}`, { waitMs: 1500 });
   await sleep(300);
+  // A block above the ground leaves the player in the air: aim from where they land.
+  const eye = await settledEye();
+  const { yaw, pitch } = aim(eye, c);
   await call('look', { yaw, pitch });
+  await sleep(200);
+  // Asked before the click, which may break or replace the block.
+  const hit = hitReport([c.x, c.y, c.z], await viewHit());
+  const drop = feet.y - (eye.y - EYE);
+  const fell = drop > 0.5 ? `\nthe player dropped ${drop.toFixed(1)} blocks after the teleport (nothing to stand on at y ${feet.y})` : '';
   const b = await clickButton(button).catch((e) => ({ error: e.message }));
   await sleep(1200);
   let view = '';
   try { view = (await call('ui', { timeoutMs: 2000 })).view; } catch (e) { view = e.message; }
-  return text(`${tp}\nlooked at ${c.x} ${c.y} ${c.z} (yaw ${yaw.toFixed(1)}, pitch ${pitch.toFixed(1)})\n${button}: ${JSON.stringify(b.block ?? b.error ?? b.held)}\n\n${view}`);
+  return text(`${hit}${fell}\n${tp}\nlooked at ${c.x} ${c.y} ${c.z} (yaw ${yaw.toFixed(1)}, pitch ${pitch.toFixed(1)})\n${button}: ${JSON.stringify(b.block ?? b.error ?? b.held)}\n\n${view}`);
 });
 // Turns at once, or along a smooth path when durationMs or points are given, optionally walking and
 // holding a button meanwhile.
@@ -1882,10 +2244,23 @@ reg('move', 'Walk with the client for a time: x = strafe (-1..1, +1 = left), z =
 // (seen 2026-11-26 while recording): fall back to the key and check the selected slot.
 reg('hotbar', 'Select a hotbar slot 0..8.', { slot: num }, async ({ slot }) => text(await selectSlot(slot)));
 reg('mouse_button', 'Attack/use/pick on what the crosshair targets (attack and use are a mouse click at the crosshair, which hits and uses entities too): click (press and release; holdTicks to hold longer, 20 ticks = 1 s), or down/up to hold.', { button: z.enum(['attack', 'use', 'pick']), action: z.enum(['click', 'down', 'up']).optional(), holdTicks: num.optional() }, async ({ button, action = 'click', holdTicks }) => {
+  if (action !== 'up') await clearScreen(false); // a click into an open screen would do nothing in the world
   if (action !== 'click') return text(await pressButton(button, action));
   return text(await clickButton(button, holdTicks));
 });
-reg('game_action', 'drop | dropAll | inventory | perspective | pause | swing.', { name: z.enum(['drop', 'dropAll', 'inventory', 'perspective', 'pause', 'swing']) }, async (a) => text(await call('action', a)));
+reg('respawn', 'Press Respawn on the death screen (ui_read cannot use that screen).', {}, async () => {
+  const view = async () => (await call('ui', { timeoutMs: 1500 })).view ?? '';
+  if (!/gameplay\/death/.test(await view())) throw new Error('the death screen is not in front');
+  // Where the button sits, as fractions of the window (measured on the 1.26 death screen).
+  const at = { rx: 0.5, ry: 0.727 };
+  await mouseModeAt(at);
+  await call('mouse', { action: 'click', ...at });
+  await sleep(2000);
+  if (/gameplay\/death/.test(await view())) throw new Error('still on the death screen after the click: use screenshot and mouse');
+  return text({ respawned: true, ...(await worldState()) });
+});
+const GAME_ACTIONS = ['drop', 'dropAll', 'inventory', 'perspective', 'pause', 'swing'];
+reg('game_action', `${GAME_ACTIONS.join(' | ')}.`, { name: z.enum(GAME_ACTIONS) }, async (a) => text(await call('action', a)));
 reg('key', 'Press/hold/release a key in the game window (names like E, ESC, ENTER, SPACE, LSHIFT, F1, SLASH, T, UP).', { key: z.string(), action: z.enum(['press', 'down', 'up']).optional(), holdMs: num.optional() }, async (a) => text(await call('key', a)));
 reg('type_text', 'Type characters into whatever has focus (a chat line, a text box).', { text: z.string() }, async (a) => text(await call('text', a)));
 reg('mouse', 'Move/click the mouse in the game window at client pixels (x,y) or fractions (rx,ry), or on a UI ref.', { action: z.enum(['move', 'down', 'up', 'click', 'wheel']).optional(), x: num.optional(), y: num.optional(), rx: num.optional(), ry: num.optional(), ref: z.string().optional(), button: z.enum(['left', 'right', 'middle']).optional(), notches: num.optional() }, async (a) => {
@@ -1940,6 +2315,9 @@ function padReport(s = {}) {
 async function serverInput() {
   if (cfg.bots === false) return 'unknown: bots are off in bedmcp config, and the bot pack reads it';
   try {
+    // A pack that never loaded cannot answer: say so at once instead of waiting 4 s.
+    const log = readLog((await srv()).dir);
+    if (!log.some((l) => l.line.includes('BEDMCPBOT#load'))) return 'unknown: the bot pack is not in the server log (server not started, or the world lacks the Beta APIs experiment)';
     // Without a known player name, the only real player on the server is the one.
     const r = await botCall({ op: 'input', player: me.player ?? undefined }, 4000);
     const p = r.players?.length === 1 ? r.players[0] : null;
@@ -1974,34 +2352,100 @@ reg('gamepad', 'Press buttons, move sticks and pull triggers on a virtual Xbox 3
 });
 
 
-reg('client_chat', 'Send a chat line or a /command FROM THE CLIENT (as the player, with the player\'s permissions) by opening chat and typing. Use server_command when you want output.', { message: z.string() }, async ({ message }) => {
+// Bedrock keeps the chat open after sending: close it so the game takes input again.
+// With its text box focused, the first ESC only takes the focus away and a second one closes the chat.
+// Returns false when the chat is still open.
+async function chatOpen() {
+  return /chat_screen/.test((await worldState()).topScreen ?? '');
+}
+async function closeChat() {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      if (!(await chatOpen())) return true;
+      const view = (await call('ui', { timeoutMs: 1500 })).view ?? '';
+      // Only act on a chat that is really in front: a stray ESC would open the pause menu.
+      if (/screen chat_screen/.test(view)) await call('key', { key: 'ESC' });
+    } catch {}
+    await sleep(400);
+  }
+  try { return !(await chatOpen()); } catch { return false; }
+}
+async function sendChat(message) {
   await call('key', { key: 'T' });
   await sleep(400);
   await call('text', { text: message });
   await sleep(150);
   await call('key', { key: 'ENTER' });
   await sleep(500);
-  // Bedrock keeps the chat open after sending: close it so the game takes input again.
-  // ESC does nothing while its text box has focus; its exit button ("Salir"/"Atrás"/"Back") does.
-  try {
-    const view = (await call('ui', { timeoutMs: 1500 })).view ?? '';
-    if (/screen chat_screen/.test(view)) {
-      const m = view.match(/button "(Salir|Atrás|Back|Exit|Close|Cerrar)" \[(e\d+)\]/);
-      if (m) await call('ui', { action: 'click', ref: m[2] });
-      else await call('key', { key: 'ESC' });
-      await sleep(300);
-    }
-  } catch {}
-  return text('sent (chat closed again)');
+  return closeChat();
+}
+reg('client_chat', 'Send a chat line or a /command FROM THE CLIENT (as the player, with the player\'s permissions) by opening chat and typing. Use server_command when you want output.', { message: z.string() }, async ({ message }) => {
+  const closed = await sendChat(message);
+  return text(closed ? 'sent (chat closed again)' : 'sent, but the chat is still open: call close_screen');
 });
+// The chat screen keeps the lines that have already faded from the HUD.
+async function readChat(close) {
+  await clearScreen(close);
+  await call('key', { key: 'T' });
+  await sleep(500);
+  let view;
+  let closed;
+  try { view = (await call('ui', {})).view; } finally { closed = await closeChat(); }
+  return closed ? view : `${view}\nThe chat is still open: call close_screen.`;
+}
+// The message lines of a chat screen view: the texts inside its messages list.
+function chatLines(view) {
+  const lines = [];
+  let depth = null;
+  for (const line of String(view).split('\n')) {
+    const indent = line.length - line.trimStart().length;
+    if (depth !== null && indent <= depth) break;
+    if (/scroll messages_scroll_view/.test(line)) depth = indent;
+    else if (depth !== null) { const m = line.match(/^\s*- text "(.*)"/); if (m) lines.push(m[1]); }
+  }
+  return lines;
+}
+// What `after` holds beyond `before`; old lines may have dropped off the top of the history.
+function newLines(before, after) {
+  for (let k = Math.min(before.length, after.length); k > 0; k--) {
+    if (before.slice(-k).every((line, i) => line === after[i])) return after.slice(k);
+  }
+  return after;
+}
+// Script messages (sendMessage, tellraw) reach the client's chat, not the server log.
+async function commandWithChat(command, opts) {
+  let before, why;
+  try { before = chatLines(await readChat(false)); } catch (e) { why = e.message; }
+  const out = await serverCommand(command, opts);
+  let added = [];
+  if (before) {
+    await sleep(500);
+    try { added = newLines(before, chatLines(await readChat(false))); } catch (e) { why = e.message; }
+  }
+  return `${out}\n--- chat lines meanwhile:\n${why ? `(not read: ${why})` : added.join('\n') || '(none)'}`;
+}
+reg('chat_read', 'Read the chat history, including lines that already faded from the screen: opens the chat, reads it, closes it. Needs no screen open.', {}, async () => text(await readChat(false)));
+reg('close_screen', 'Close whatever form, menu or chat is in front. Does nothing on the normal game view (a blind ESC would open the pause menu).', {}, async () => text({ closed: (await clearScreen(true)) ?? 'nothing was open' }));
+reg('blocks', 'Read blocks and container contents on this session\'s server without changing anything. A box from-to of at most 32768 blocks: returns counts per block type, containers with their items ([slot, id, count, custom name if any, then {damage, maxDurability} for a worn item]), and with "type" (part of a block id, e.g. "chest") the positions of matching blocks. Only loaded chunks can be read.', {
+  from: z.array(z.number()).length(3), to: z.array(z.number()).length(3).optional(), type: z.string().optional(), dimension: z.enum(['overworld', 'nether', 'the_end']).optional(),
+}, async (a) => text(await readBlocks(a)));
 reg('release_input', 'Release every held key/button and stop movement.', {}, async () => text(await call('release')));
 
 // --- inspecting
 // --- bots (simulated players of bedmcp's bot pack, on this session's server)
 // A request is a /scriptevent; the pack answers with one log line "BEDMCPBOT#<id> <json>".
+// Why the server's bot pack did not load, read from its log, or null.
+function botPackError(dir) {
+  const line = readLog(dir).map((l) => l.line).findLast((l) => /\bERR\b.*Plugin \[bedmcp bots\b/.test(l));
+  if (!line) return null;
+  if (/Beta APIs experiment is not enabled/i.test(line)) return 'the world lacks the Beta APIs experiment, which the bot pack needs: pass betaApis:true to server_restart (server copy only), or turn it on in the project\'s test world, for bots and the journal (entities with details:true works without it)';
+  return `the bot pack did not load: ${line.slice(line.indexOf('Plugin ['))}`;
+}
 async function botCall(q, timeoutMs) {
   const s = await srv();
   if (cfg.bots === false) throw new Error('bots are off in bedmcp config ("bots": false)');
+  const broken = botPackError(s.dir);
+  if (broken) throw new Error(broken); // no point waiting for a pack that is not running
   const id = Math.random().toString(36).slice(2, 10);
   const from = readLog(s.dir).length;
   const body = JSON.stringify({ ...Object.fromEntries(Object.entries(q).filter(([, v]) => v !== undefined)), id });
@@ -2077,8 +2521,45 @@ async function myEye() {
 }
 // A target is [x, y, z] or a bot-pack target ("@client" is not useful here: a player/bot name,
 // an entity id, or a type like "minecraft:zombie", the nearest to this session's player).
+// Without the bot pack (no Beta APIs in the world, or bots off), the server's own "querytarget"
+// finds the target. It gives a player's eyes but another entity's feet: aim about a block above those.
+async function locateByCommand(t) {
+  const from = await target(me.player ?? undefined);
+  const query = async (selector) => {
+    const out = await serverCommand(`execute as ${from} at @s run querytarget ${selector}`, { waitMs: 2500 });
+    const start = out.indexOf('[', out.indexOf('Target data'));
+    return out.includes('Target data') ? JSON.parse(out.slice(start, out.lastIndexOf(']') + 1)) : [];
+  };
+  const isId = /^-?\d+$/.test(t), isType = t.includes(':');
+  if (t === '@client' || /["\r\n]/.test(t)) throw new Error(`cannot locate "${t}" without the bot pack: give a player name, an entity id, a type or [x, y, z]`);
+  const selector = isId ? '@e' : !isType ? `@a[name="${t}"]` : t === 'minecraft:player' ? '@a[c=1,rm=0.1,r=64]' : `@e[type=${t},c=1,r=64]`;
+  const hit = (await query(selector)).find((e) => !isId || String(e.uniqueId) === t);
+  if (!hit) throw new Error(`no ${isId ? `entity with id ${t}` : isType ? `${t} within 64 blocks` : `player "${t}"`}`);
+  const isPlayer = !isType && !isId ? true : t === 'minecraft:player' || (isId && (await query('@a')).some((p) => String(p.uniqueId) === t));
+  const p = hit.position;
+  const at = { x: p.x, y: isPlayer ? p.y - EYE : p.y, z: p.z };
+  return { at, eye: { ...at, y: at.y + (isPlayer ? EYE : 1) }, who: { type: isType ? t : isPlayer ? 'minecraft:player' : undefined, id: String(hit.uniqueId), name: isType || isId ? undefined : t } };
+}
+// The eye once the player has stopped falling (or after 3 s).
+async function settledEye() {
+  let last = (await myEye()).eye;
+  for (let i = 0; i < 20; i++) {
+    await sleep(150);
+    const { eye } = await myEye();
+    if (Math.abs(eye.y - last.y) < 0.01) return eye;
+    last = eye;
+  }
+  return last;
+}
 async function locate(t) {
-  if (Array.isArray(t) || (t && typeof t === 'object')) { const v = toVec(t); return { at: v, eye: { ...v, y: v.y + 0.5 } }; }
+  const block = blockTarget(t);
+  if (block) return block;
+  if (Array.isArray(t) || (t && typeof t === 'object')) {
+    const v = toVec(t);
+    if (![v.x, v.y, v.z].every(Number.isFinite)) throw new Error(`${JSON.stringify(t)} is not a target: give [x, y, z], a player or bot name, an entity id or a type. In a sequence step the target is the value itself: {"walk_to": target, "within": n}, not {"walk_to": {"target": ..., "within": n}}.`);
+    return { at: v, eye: { ...v, y: v.y + 0.5 } };
+  }
+  if (cfg.bots === false || botPackError((await srv()).dir)) return locateByCommand(String(t));
   const r = await botCall({ op: 'locate', target: t, from: me.player ?? undefined }, 6000);
   return { at: r.at, eye: r.eye, who: { type: r.type, id: r.id, name: r.name } };
 }
@@ -2129,7 +2610,10 @@ async function clearScreen(close) {
   const w = await worldState();
   if (!(w.showingMenu || (w.topScreen && !/hud_screen/.test(w.topScreen)))) return null;
   if (!close) throw new Error(`a screen is open (${w.topScreen}): close it first (key ESC, or ui_read + ui_click), or pass closeScreens`);
-  await call('key', { key: 'ESC' }); await sleep(400);
+  // ESC does not close the chat while its text box has focus.
+  if (/chat_screen/.test(w.topScreen ?? '')) {
+    if (!(await closeChat())) throw new Error('the chat is still open after 4 tries to close it');
+  } else { await call('key', { key: 'ESC' }); await sleep(400); }
   return w.topScreen;
 }
 async function clientAttack(t, count = 1, gapMs = 450, close = false) {
@@ -2251,7 +2735,9 @@ reg('profiler', 'Script CPU profiler of this session\'s test server ("script pro
 // A list of steps run in order by bedmcp, without a round trip per step. Each step is an object with
 // one action key. The world journal runs meanwhile; each step's result lists what happened.
 let seqCloseScreens = false;
-const STEP_KEYS = ['walk_to', 'look_at', 'look', 'attack', 'use', 'wait', 'screenshot', 'ui_read', 'ui_click', 'key', 'command', 'chat', 'bot', 'hotbar', 'jump', 'move', 'tps', 'events'];
+// Why the journal is off, as last reported: said once, not on every sequence.
+let journalTold = '';
+const STEP_KEYS = ['walk_to', 'look_at', 'look', 'attack', 'use', 'wait', 'screenshot', 'ui_read', 'ui_click', 'key', 'command', 'chat', 'bot', 'hotbar', 'jump', 'move', 'tps', 'events', 'close_screen', 'chat_read', 'blocks', 'game_action', 'repeat'];
 async function runStep(st) {
   const key = STEP_KEYS.find((k) => st[k] !== undefined);
   if (!key) throw new Error(`a step needs one of: ${STEP_KEYS.join(', ')}`);
@@ -2268,22 +2754,48 @@ async function runStep(st) {
     case 'ui_click': return call('ui', { action: 'click', ref: v });
     case 'key': return call('key', typeof v === 'string' ? { key: v } : v);
     case 'command': return { output: await serverCommand(v, { waitMs: st.waitMs ?? 1500 }) };
-    case 'chat': { await call('key', { key: 'T' }); await sleep(400); await call('text', { text: v }); await sleep(150); await call('key', { key: 'ENTER' }); return { said: v }; }
+    case 'chat': {
+      await clearScreen(seqCloseScreens);
+      if (!(await sendChat(v))) throw new Error('sent, but the chat is still open');
+      return { said: v };
+    }
     case 'bot': return botCall(v, v.op === 'move' && v.wait ? (v.timeoutSec ?? 20) * 1000 + 5000 : 15000);
     case 'hotbar': return selectSlot(v);
     case 'jump': return call('input', { jump: true, ttlMs: 200 });
+    case 'game_action': {
+      if (!GAME_ACTIONS.includes(v)) throw new Error(`game_action needs one of: ${GAME_ACTIONS.join(', ')}`);
+      await clearScreen(seqCloseScreens);
+      return call('action', { name: v });
+    }
     case 'move': { const r = await call('input', { move: { x: v.x ?? 0, z: v.z ?? 0 }, jump: v.jump, sprint: v.sprint, sneak: v.sneak, ttlMs: v.ms ?? 1000 }); await sleep((v.ms ?? 1000) + 100); return r; }
+    case 'close_screen': return { closed: (await clearScreen(true)) ?? 'nothing was open' };
+    case 'chat_read': return { view: await readChat(seqCloseScreens) };
+    case 'blocks': return { output: await readBlocks(v) };
     case 'tps': return botCall({ op: 'tps', seconds: typeof v === 'number' ? v : 5 }, 6000);
     case 'events': return { events: (await eventsRead({ filter: typeof v === 'string' ? v : undefined })).events.length };
+    case 'repeat': return repeatSteps(v, { step: checkedStep, command: (c) => serverCommand(c, { waitMs: 1500 }), progress });
   }
 }
-reg('sequence', 'Run several steps in a row on this session\'s client, in one call: e.g. walk to A, look at a mob, attack 3 times, wait, screenshot, walk to B, read a form. Steps (one key each): walk_to (target, with optional within/sprint/timeoutSec), look_at (target, with optional durationMs to turn smoothly), look {yaw,pitch} or the look tool\'s smooth form ({yaw,pitch,durationMs} or {points:[...]}, with move and hold to walk or mine while turning), attack (count, with target; or {target,count}), use (true or {target}), wait (seconds), screenshot ("label"), ui_read, ui_click (ref), key, command (server command), chat (client chat line), bot ({op, ...} as the bot tool), hotbar (slot), jump, move {x,z,ms}, tps. Targets: [x,y,z], a player/bot name, an entity id or a type ("minecraft:zombie"). While it runs, the world journal records what happens: each step returns its events (hurt, die, spawn, pickup ...), and the end lists TPS, server errors and, with record, a video file. Stops at the first failing step unless continueOnError.', {
+// One step with its checks: walk_to must get there, and `expect` must match.
+async function checkedStep(st) {
+  let out, ok = true;
+  try { out = await runStep(st); } catch (e) { ok = false; out = { error: e.message }; }
+  if (out?.arrived === false) ok = false; // walk_to did not get there
+  if (ok && st.expect !== undefined) {
+    let why;
+    try { why = checkExpect(st.expect, out); } catch (e) { why = e.message; }
+    if (why) { ok = false; out = { ...out, error: why }; }
+  }
+  return { out, ok };
+}
+reg('sequence', 'Run several steps in a row on this session\'s client, in one call: e.g. walk to A, look at a mob, attack 3 times, wait, screenshot, walk to B, read a form. Steps (one key each): walk_to (target, with optional within/sprint/timeoutSec), look_at (target, with optional durationMs to turn smoothly), look {yaw,pitch} or the look tool\'s smooth form ({yaw,pitch,durationMs} or {points:[...]}, with move and hold to walk or mine while turning), attack (count, with target; or {target,count}), use (true or {target}), wait (seconds), screenshot ("label"), ui_read, ui_click (ref), key, command (server command), chat (client chat line), bot ({op, ...} as the bot tool), hotbar (slot), jump, move {x,z,ms}, tps, game_action ("drop", "dropAll", "inventory", "perspective", "pause" or "swing"), repeat ({steps, until, times, timeoutSec}: runs steps again and again until the server command "until" succeeds, or {command, expect} matches, checked after each pass; times 20 by default, most 100; timeoutSec 120, most 180; e.g. {repeat: {steps: [{command: "tp @a @e[type=cow,c=1]"}, {wait: 5}], until: {command: "testfor @e[type=cow]", expect: {count: 0}}}}). look_at [x,y,z] aims half a block above the point, which for whole numbers is a block\'s corner: to aim at a block, use {block:[x,y,z]} (its centre). Targets: [x,y,z], {block:[x,y,z]}, a player/bot name, an entity id or a type ("minecraft:zombie"). While it runs, the world journal records what happens: each step returns its events (hurt, die, spawn, pickup ...), and the end lists TPS, server errors and, with record, a video file. Stops at the first failing step unless continueOnError. A step fails on an error, not on a command that found nothing: add expect to a step to check its output, a regex ("Found Cow") or {match, not, count, min, max}, e.g. {command: "testfor @e[type=cow]", expect: {count: 1}}.', {
   steps: z.array(z.record(z.any())).min(1).max(100),
   record: z.union([z.boolean(), z.enum(['mp4', 'gif'])]).optional().describe('record the whole sequence as a video (true = mp4)'),
   name: z.string().optional().describe('a short name (video file)'),
   track: z.array(z.string()).optional().describe('entities whose positions the journal logs (types, names or ids)'),
   eventsPerStep: num.optional().describe('most events listed per step (default 25; counts are always complete)'),
   continueOnError: z.boolean().optional(),
+  detail: z.boolean().optional().describe('return the whole run as JSON (default: one line per step, full detail only for failed steps)'),
   closeScreens: z.boolean().optional().describe('walk_to steps press ESC on forms or menus that open on the way (default false: the step fails and names the screen)'),
 }, async (a) => {
   seqCloseScreens = !!a.closeScreens;
@@ -2291,19 +2803,21 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
   const g = await findGame();
   if (!g) throw new Error('this session\'s game is not running: dev_cycle first');
   const logFrom = readLog(s.dir).length;
-  let journalOk = true, cursor = 0;
-  try { cursor = (await botCall({ op: 'events_start', track: a.track, perfEvery: 20 }, 6000)).cursor; } catch (e) { journalOk = false; log('journal:', e.message); }
+  let journalOk = true, journalWhy = '', cursor = 0;
+  try { cursor = (await botCall({ op: 'events_start', track: a.track, perfEvery: 20 }, 6000)).cursor; } catch (e) { journalOk = false; journalWhy = e.message; log('journal:', e.message); }
   let beforeRecord = [];
   if (a.record) beforeRecord = await readyToRecord(g);
   if (a.record) await recorder.start({ name: a.name ?? 'sequence', seconds: 600, format: a.record === 'gif' ? 'gif' : 'mp4' });
   const results = [], shots = [];
+  const runFile = join(s.dir, 'logs', 'bedmcp-sequence.jsonl');
+  const keep = (line) => { try { appendFileSync(runFile, `${JSON.stringify(line)}\n`); } catch (e) { log('sequence file:', e.message); } };
+  try { mkdirSync(join(s.dir, 'logs'), { recursive: true }); writeFileSync(runFile, ''); } catch (e) { log('sequence file:', e.message); }
+  keep({ started: new Date().toISOString(), steps: a.steps.length });
   let failed = null;
   const t0 = Date.now();
   for (let i = 0; i < a.steps.length; i++) {
     const st = a.steps[i], ts = Date.now();
-    let out, ok = true;
-    try { out = await runStep(st); } catch (e) { ok = false; out = { error: e.message }; }
-    if (out?.arrived === false) ok = false; // walk_to did not get there
+    let { out, ok } = await checkedStep(st);
     if (st.screenshot !== undefined && ok) { try { shots.push({ label: typeof st.screenshot === 'string' ? st.screenshot : `step ${i + 1}`, img: await screenshotContent({ maxWidth: 960 }) }); } catch (e) { out = { error: e.message }; } }
     const row = { step: i + 1, do: st, ok, ms: Date.now() - ts, result: out };
     if (journalOk) {
@@ -2319,7 +2833,9 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
         if (pos.length) row.tracked = pos.slice(-5).map(compactEvent);
       } catch (e) { row.events = { error: e.message }; }
     }
+    if (st.command !== undefined && /^success=false/.test(out?.output ?? '')) row.noEffect = true;
     results.push(row);
+    keep(row);
     if (!ok && !a.continueOnError) { failed = i + 1; break; }
   }
   let video = null;
@@ -2327,12 +2843,21 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
   if (video && beforeRecord.length) video = { ...video, before: beforeRecord };
   let perf = null;
   if (journalOk) { try { perf = await botCall({ op: 'tps', seconds: Math.min(60, Math.ceil((Date.now() - t0) / 1000)) }, 6000); } catch {} }
-  await sleep(800); // LeviLamina buffers latest.log a little
-  const errors = readLog(s.dir).slice(logFrom).map((l) => l.line).filter((l) => /ERROR|ERR\]|\[Scripting\].*(error|Error)|Exception/.test(l)).slice(-30);
-  const summary = { steps: a.steps.length, ran: results.length, failedAt: failed, seconds: +((Date.now() - t0) / 1000).toFixed(1), perf, serverErrors: errors.length ? errors : 'none', video, journal: journalOk ? 'on' : 'off (bot pack not answering: server_restart installs it)' };
-  const content = [{ type: 'text', text: JSON.stringify({ summary, results }, null, 1) }];
+  await sleep(800); // give late script errors time to be printed
+  const errors = readLog(s.dir).slice(logFrom).map((l) => l.line).filter((l) => /ERROR|\bERR\b|\[Scripting\].*(error|Error)|Exception/.test(l) && !expectedError(l)).slice(-30);
+  const summary = { steps: a.steps.length, ran: results.length, failedAt: failed, seconds: +((Date.now() - t0) / 1000).toFixed(1), perf, serverErrors: errors.length ? errors : 'none', video, journal: journalOk ? 'on' : `off (${journalWhy})`, journalTold: !journalOk && journalWhy === journalTold };
+  journalTold = journalOk ? '' : journalWhy;
+  const full = { summary, results };
+  const content = [{ type: 'text', text: a.detail ? JSON.stringify(full, null, 1) : sequenceReport(full, STEP_KEYS, a) }];
   for (const sh of shots) content.push({ type: 'text', text: `screenshot: ${sh.label}` }, sh.img);
+  keep({ finished: new Date().toISOString() });
   return { content };
+});
+reg('sequence_last', 'The steps of the last sequence on this server that have finished, one JSON line each, also when that call was interrupted. No "finished" line at the end means it stopped early or is still running.', {}, async () => {
+  const s = await srv();
+  let saved = '';
+  try { saved = readFileSync(join(s.dir, 'logs', 'bedmcp-sequence.jsonl'), 'utf8'); } catch { /* none yet */ }
+  return text(saved.trim() || 'no sequence has been saved on this server');
 });
 
 // --- script debugger (src/debugger.mjs): breakpoints, stack, variables, eval, live stats
@@ -2396,7 +2921,8 @@ reg('debug', 'Script debugger on this session\'s test server (the protocol of th
   }
 });
 
-reg('entities', 'List entities with position via the server ("querytarget"), around this session\'s player. selector example: @e[type=minecraft:zombie,r=30] or @e[family=mob]. Positions are relative to the player when r= is used.', { selector: z.string().optional(), player: z.string().optional() }, async ({ selector = '@e[r=32]', player }) => {
+reg('entities', 'List entities with position via the server ("querytarget"), around this session\'s player. selector example: @e[type=minecraft:zombie,r=30] or @e[family=mob]. Positions are relative to the player when r= is used. details:true gives one JSON line per entity with type, position, name, health [current, max], color, variant, baby/tamed/sheared/saddled, tags, effects and dynamic properties, and for a dropped item its id, count, custom name and durability (works without Beta APIs).', { selector: z.string().optional(), player: z.string().optional(), details: z.boolean().optional() }, async ({ selector = '@e[r=32]', player, details }) => {
+  if (details) return text(await entityDetails(selector, player));
   return text(await serverCommand(`execute as ${await target(player)} at @s run querytarget ${selector}`, { waitMs: 2500 }));
 });
 reg('bedd_call', 'Escape hatch: send any Be.D.D. WebSocket op to this session\'s game with its fields (ping, world, ui, oreui, stack {view:true}, timescale, settings, tap, state ...).', { op: z.string(), fields: z.record(z.any()).optional() }, async ({ op, fields }) => {
