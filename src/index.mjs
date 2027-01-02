@@ -55,11 +55,28 @@ const inside = (dir, root) => { const d = normPath(dir), r = normPath(root); ret
 let PROJECT_DIR = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());
 let PROJECT_SET = false;
 let betaAsked = null; // the betaApis param, kept for the session; null: the project's "betaApis"
-const PROJECT_DIR_FROM = process.env.CLAUDE_PROJECT_DIR ? "CLAUDE_PROJECT_DIR" : "the working directory";
+let PROJECT_DIR_FROM = process.env.CLAUDE_PROJECT_DIR ? "CLAUDE_PROJECT_DIR" : "the working directory";
 const USER_DIR = expandEnv(process.env.BEDMCP_HOME || '%USERPROFILE%\\.bedmcp');
 const PROJECT_FILES = ['bedmcp.json', '.bedmcp.json'];
 const MACHINE_KEYS = ['bedd', 'beddHome', 'stateDir', 'slot', 'maxClients', 'slotIdleMinutes', 'exclusiveSignaling', 'worldMode', 'hotMod', 'bots', 'skins', 'language', 'graphics'];
 const CONFIG_SOURCES = [];
+
+// The desktop app starts MCP servers in C:\Windows\System32, which is no project. "defaultProject"
+// (machine config only) names the folder to use then; passing project still wins.
+const WINDOWS_DIR = process.env.SystemRoot || 'C:\\Windows';
+let DEFAULT_FROM = null; // the config file whose "defaultProject" this session started with
+let DEFAULT_BAD = null;  // why a "defaultProject" was not used
+if (!process.env.CLAUDE_PROJECT_DIR && inside(PROJECT_DIR, WINDOWS_DIR)) {
+  const envFile = process.env.BEDMCP_CONFIG ? resolve(process.env.BEDMCP_CONFIG) : null;
+  for (const f of envFile ? [envFile] : [join(USER_DIR, 'config.json'), join(here, '..', 'config.json')]) {
+    const named = existsSync(f) ? readJsonFile(f)?.defaultProject : undefined;
+    if (!named) continue;
+    const d = resolve(expandEnv(String(named)));
+    if (existsSync(d) && !inside(d, WINDOWS_DIR)) { PROJECT_DIR = d; DEFAULT_FROM = f; PROJECT_DIR_FROM = `"defaultProject" in ${f}`; }
+    else DEFAULT_BAD = `"defaultProject" in ${f} names ${d}, which is not a usable folder`;
+    break;
+  }
+}
 
 function findProjectFile(dir) {
   for (let d = dir; ; d = dirname(d)) {
@@ -493,7 +510,7 @@ guardProject();
 function applyProject(dir) {
   const d = resolve(expandEnv(dir));
   if (!existsSync(d)) throw new Error(`project folder ${d} does not exist`);
-  if (samePath(d, PROJECT_DIR)) return null;
+  if (samePath(d, PROJECT_DIR)) { PROJECT_SET = true; return null; }
   const prev = PROJECT_DIR;
   PROJECT_DIR = d;
   let next;
@@ -1432,9 +1449,9 @@ async function useProject(p) {
 // folder would count as the project, and server_start would copy the Windows registry's "config".
 const NEEDS_PROJECT = new Set(['build_packs', 'dev_cycle', 'server_start', 'server_restart', 'world_import', 'pack_sync']);
 function noProject() {
-  if (PROJECT_SET || !inside(SOURCE_DIR, process.env.SystemRoot || 'C:\\Windows')) return null;
+  if (PROJECT_SET || !inside(SOURCE_DIR, WINDOWS_DIR)) return null;
   const last = readJson(join(STATE, 'last-project.json'))?.project;
-  return `bedmcp does not know which project to use: none was passed since it started, and it started in ${SOURCE_DIR}. Pass project:"<folder>"${last ? ` (last used: ${last})` : ''}.`;
+  return `bedmcp does not know which project to use: none was passed since it started, and it started in ${SOURCE_DIR}. Pass project:"<folder>"${last ? ` (last used: ${last})` : ''}.${DEFAULT_BAD ? ` ${DEFAULT_BAD}.` : ''}`;
 }
 // Other live sessions on the same project folder: they share its packs, so a build here changes theirs.
 const sharingSessions = () => sessions().filter((x) => x.pid !== ME && x.project && samePath(x.project, SOURCE_DIR));
@@ -1450,6 +1467,7 @@ const reg = (name, description, shape, fn) => mcp.tool(name, description, PROJEC
   try {
     const r = await fn(args ?? {});
     if (switched && r?.content) r.content.unshift({ type: 'text', text: switched });
+    else if (DEFAULT_FROM && !PROJECT_SET && NEEDS_PROJECT.has(name) && r?.content) r.content.unshift({ type: 'text', text: `project ${SOURCE_DIR} (the "defaultProject" in ${DEFAULT_FROM}; pass project:"<folder>" to use another)` });
     if (slotNote && r?.content) { r.content.unshift({ type: 'text', text: slotNote }); slotNote = null; }
     return r;
   } catch (e) { return fail(e); }
@@ -1514,7 +1532,13 @@ async function setupCheck() {
 reg('setup_check', 'Check that bedmcp can run here: Node, Be.D.D., the Minecraft instance, the test server, and what it found in this project (world, packs, build steps, variants), with the fix for anything missing. Cheap; changes nothing. Run it first in a new project or when a tool says something is missing.', {}, async () => text(await setupCheck()));
 
 // --- sessions
-reg('server_sessions', 'This session\'s slot and server, and the other Claude sessions that use bedmcp right now (each has its own client and server). Optionally name this session and say what it is testing.', {
+// players: everyone on this session's server; testClient: the one that is this session's own game
+// (null while it is not there, or not yet known).
+async function serverPlayers(up) {
+  const players = up ? await onlinePlayers() : [];
+  return { players, testClient: players.includes(me.player) ? me.player : null };
+}
+reg('server_sessions', 'This session\'s slot and server, and the other Claude sessions that use bedmcp right now (each has its own client and server). myServer.testClient names which of the players is this session\'s own game. Optionally name this session and say what it is testing.', {
   name: z.string().optional().describe('a short name for this session, e.g. "shop UI"'),
   activity: z.string().optional().describe('what this session is doing, e.g. "testing the shop form"'),
   ...(VARIANTS ? { variant: variantArg.variant.describe('pick the project variant for this session (takes effect at the next server start or dev_cycle)') } : {}),
@@ -1529,7 +1553,7 @@ reg('server_sessions', 'This session\'s slot and server, and the other Claude se
     me: describe(me),
     variant: variantNote(),
     ...(up && variantChanged(s) ? { note: 'the server runs another variant: the next dev_cycle (or server_restart) switches it' } : {}),
-    myServer: { name: s.name, dir: s.dir, port: s.port, running: !!up, pid: up?.pid, players: up ? await onlinePlayers() : [] },
+    myServer: { name: s.name, dir: s.dir, port: s.port, running: !!up, pid: up?.pid, ...await serverPlayers(up) },
     others: sessions().filter((x) => x.pid !== ME).map(describe),
   });
 });
@@ -1607,14 +1631,33 @@ reg('world_import', 'Replace this session\'s server world with the project\'s cu
 });
 
 // Named copies of this server's world, so a test can put it back the way it was.
-async function stoppedWorld() {
+async function worldPaths() {
   const s = await srv();
-  if (await runningServer()) throw new Error('stop the server first (server_stop)');
   const level = levelName(s.dir);
   return { s, dst: join(s.dir, 'worlds', level), root: join(STATE, 'snapshots', `${s.name}-${level}`) };
 }
+async function stoppedWorld() {
+  const paths = await worldPaths();
+  if (await runningServer()) throw new Error('stop the server first (server_stop)');
+  return paths;
+}
 const snapshotName = z.string().regex(/^[A-Za-z0-9_-]{1,60}$/);
 const snapshotList = (root) => (existsSync(root) ? readdirSync(root).filter((d) => isWorld(join(root, d))) : []);
+const requireSnapshot = (root, name) => {
+  if (!isWorld(join(root, name))) throw new Error(`no snapshot ${name}; there are: ${snapshotList(root).join(', ') || 'none'}`);
+};
+// Puts a snapshot back as this session's server world; the server must be stopped.
+async function restoreSnapshot(name) {
+  const { s, dst, root } = await stoppedWorld();
+  return withLock(`server-${s.name}`, async () => {
+    requireSnapshot(root, name);
+    const backup = backupWorld(s);
+    if (existsSync(dst)) safeRm(dst);
+    cpSync(join(root, name), dst, { recursive: true });
+    const warning = cfg.server.freshWorldOnStart !== false ? 'server.freshWorldOnStart is on: the next server_start copies the project\'s world over this one' : null;
+    return { restored: name, saved: savedAt(root, name), backup, warning };
+  });
+}
 
 reg('world_snapshot', 'Save a named copy of this session\'s server world, to put back later with world_restore. The server must be stopped.', {
   name: snapshotName,
@@ -1636,17 +1679,9 @@ reg('world_snapshot', 'Save a named copy of this session\'s server world, to put
 reg('world_restore', 'Put a snapshot from world_snapshot back as this session\'s server world; the replaced world is backed up first. Without a name, lists the snapshots, newest first, with the time each was saved. The server must be stopped.', {
   name: snapshotName.optional(),
 }, async ({ name }) => {
-  const { s, dst, root } = await stoppedWorld();
-  if (!name) return text({ snapshots: datedSnapshots(root, snapshotList(root)) });
-  return withLock(`server-${s.name}`, async () => {
-    const from = join(root, name);
-    if (!isWorld(from)) throw new Error(`no snapshot ${name}; there are: ${snapshotList(root).join(', ') || 'none'}`);
-    const backup = backupWorld(s);
-    if (existsSync(dst)) safeRm(dst);
-    cpSync(from, dst, { recursive: true });
-    const warning = cfg.server.freshWorldOnStart !== false ? 'server.freshWorldOnStart is on: the next server_start copies the project\'s world over this one' : null;
-    return text({ restored: name, saved: savedAt(root, name), backup, warning });
-  });
+  if (name) return text(await restoreSnapshot(name));
+  const { root } = await stoppedWorld();
+  return text({ snapshots: datedSnapshots(root, snapshotList(root)) });
 });
 
 // --- client lifecycle
@@ -1682,7 +1717,7 @@ reg('game_stop', 'Close this session\'s game client.', {}, async () => {
 reg('game_status', 'Is this session\'s client up, in a world, connected where, which screen is in front, player position and rotation; and this session\'s server.', {}, async () => {
   const s = await srv();
   const up = await runningServer().catch(() => null);
-  const server = { name: s.name, port: s.port, running: !!up, pid: up?.pid, players: up ? await onlinePlayers() : [] };
+  const server = { name: s.name, port: s.port, running: !!up, pid: up?.pid, ...await serverPlayers(up) };
   const g = await findGame();
   if (!g) return text({ running: false, slot: s.slot, server });
   const [world, conn] = await Promise.all([worldState(), call('join')]);
@@ -1722,11 +1757,17 @@ reg('game_join', 'Join a server (default: this session\'s server). Waits until i
   const skin = !a.host && !a.port ? await reapplySkin(world) : null;
   return text({ ...(packs ? { packs } : {}), ...(retried ? { retried } : {}), join: r, world, ...(skin ? { skin } : {}) });
 });
-reg('session_stop', 'End this session\'s testing: close its game client and stop its server cleanly.', {}, async () => {
+reg('session_stop', 'End this session\'s testing: close its game client and stop its server cleanly. With restore, then puts that world_snapshot back (the replaced world is backed up first).', {
+  restore: snapshotName.optional().describe('a world_snapshot name to put back once the server is stopped. Checked first: an unknown name stops nothing.'),
+}, async ({ restore }) => {
+  if (restore) requireSnapshot((await worldPaths()).root, restore);
   await stopInput();
   const out = {};
   if (await findGame()) { await stopClient(); out.client = 'stopped'; } else out.client = 'not running';
   out.server = await serverStop();
+  if (restore) {
+    try { out.restore = await restoreSnapshot(restore); } catch (e) { throw new Error(`client and server are stopped, but ${restore} was NOT restored: ${e.message}`); }
+  }
   return text(out);
 });
 reg('game_leave', 'Leave the current world/server and wait for the title screen (a join sent earlier hangs). game_join then comes back with the resource packs re-read from disk.', {}, async () => text(await leave()));

@@ -132,6 +132,7 @@ points to one file instead):
 | `ffmpeg` | `ffmpeg` on PATH (for `record`) |
 | `recordDir` | `stateDir\recordings` |
 | `projects` | `{ "<folder>": { ...bedmcp.json keys } }`, for projects you can't add a file to |
+| `defaultProject` | unset: a project folder to use when bedmcp starts in a Windows folder (the Claude desktop app does) and no `project` was passed. Results of `dev_cycle`, `build_packs`, `server_start` and the like say when they used it |
 
 ## Tools
 
@@ -142,6 +143,8 @@ points to one file instead):
 - Code: `debug` (script debugger: breakpoints in TypeScript, stack, variables, eval, live engine stats)
 - Server: `server_start`, `server_stop`, `server_restart`, `server_command`, `server_logs`, `build_packs`, `world_import`, `world_snapshot`, `world_restore`
 - Client: `game_launch`, `game_stop`, `game_status`, `game_join`, `game_leave`, `session_stop`, `pack_sync`
+  `session_stop` with `restore: "<snapshot>"` also puts that `world_snapshot` back once the server is stopped.
+  `game_status` and `server_sessions` give `testClient`: which of the server's players is this session's game.
 - See: `screenshot`, `record` (MP4/GIF video), `ui_read`, `wait_for_screen`, `player_state`, `entities`
   `screenshot` with `hideHud: true` leaves out the HUD and its chat lines (F1 before and after).
   `server_logs` leaves out bedmcp's own long answers and labels the bot pack's expected Beta APIs

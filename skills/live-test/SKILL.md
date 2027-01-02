@@ -112,7 +112,7 @@ bedmcp reads its project folder once, when it starts (the folder the chat was op
 
 ## When done
 
-`session_stop` closes this session's client and stops its server cleanly; closing the chat does the same. bedmcp never kills a server (a forced kill can corrupt the world); if `server_stop` times out, report it.
+`session_stop` closes this session's client and stops its server cleanly (with `restore: "<snapshot>"` it then puts that `world_snapshot` back); closing the chat does the same without the restore. bedmcp never kills a server (a forced kill can corrupt the world); if `server_stop` times out, report it.
 
 ## Leave to the user
 
