@@ -60,6 +60,29 @@ function blocks(dimension, box, type) {
   return out;
 }
 
+// What a player's crosshair is on: the first block on the view line, or an entity in front of it.
+function view(player) {
+  const eye = player.getHeadLocation();
+  const seen = player.getBlockFromViewDirection({ maxDistance: 12, includePassableBlocks: true });
+  const out = {};
+  if (seen) {
+    const { x, y, z } = seen.block.location;
+    out.block = { id: seen.block.typeId, at: [x, y, z] };
+    out.distance = round(Math.hypot(x + seen.faceLocation.x - eye.x, y + seen.faceLocation.y - eye.y, z + seen.faceLocation.z - eye.z));
+  }
+  const front = player.getEntitiesFromViewDirection({ maxDistance: out.distance ?? 12 })
+    .find((h) => h.entity.typeId !== 'minecraft:item' && h.entity.typeId !== 'minecraft:xp_orb');
+  if (front) { out.entity = front.entity.typeId; out.distance = round(front.distance); }
+  return out;
+}
+
+system.afterEvents.scriptEventReceive.subscribe(({ id, message, sourceEntity }) => {
+  if (id !== 'bedmcp:view' || !sourceEntity?.isValid) return;
+  let data;
+  try { data = view(sourceEntity); } catch (error) { data = { error: String(error) }; }
+  console.warn(`bedmcp-view ${message} ${JSON.stringify(data)}`);
+}, { namespaces: ['bedmcp'] });
+
 system.afterEvents.scriptEventReceive.subscribe(({ id, message }) => {
   if (id !== 'bedmcp:blocks') return;
   const [nonce, dimension, ...rest] = message.split(' ');

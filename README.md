@@ -225,8 +225,8 @@ xmake -y
 ```
 
 Steps: `walk_to`, `look_at`, `look`, `attack`, `use`, `wait`, `screenshot`, `ui_read`, `ui_click`,
-`key`, `command`, `chat`, `bot`, `hotbar`, `jump`, `move`, `tps`, `repeat`. Targets are `[x, y, z]`, a player or
-bot name, an entity id, or a type (the nearest). `walk_to` turns toward the target and holds forward
+`key`, `command`, `chat`, `bot`, `hotbar`, `jump`, `move`, `tps`, `repeat`. Targets are `[x, y, z]`,
+`{"block": [x, y, z]}` (that block's centre), a player or bot name, an entity id, or a type (the nearest). `walk_to` turns toward the target and holds forward
 (jumping small steps, slowing down near the end); it is a straight line, not path finding, and it
 reports a form or menu that takes the input (`closeScreens` presses ESC on them). `attack` is a real
 left click at the crosshair. `chat` closes the chat again after sending.
@@ -357,7 +357,11 @@ and [LeviLauncher](https://github.com/LiteLDev/LeviLauncher) by LiteLDev. Not af
 - `blocks` (tool and step) reads block counts, matching positions and container items in a box without changing anything. The chunks must be loaded.
 - A `command` step that reports `success=false` is shown as `NOOP`. It does not fail the sequence.
 - `tp ... facing x y z` aims from the player's feet, not the eyes, so the camera pitch is off. To look
-  at something, `tp` without `facing`, then use the `look_at` step (it aims half a block above `[x, y, z]`).
+  at something, `tp` without `facing`, then use the `look_at` step. It aims half a block above `[x, y, z]`,
+  which for whole numbers is a block's corner: `{"look_at": {"block": [x, y, z]}}` aims at the block itself.
+- `interact_block` aims from where the player lands after the teleport, and its first line says which
+  block the crosshair was on (`hit:` or `MISSED`).
+- `world_restore` without a name lists the snapshots newest first, with the time each was saved.
 - A `game_action` step does what the `game_action` tool does, e.g. `{ "game_action": "drop" }`.
 - `server_command` with `chat: true` also returns the chat lines the client got meanwhile (script messages do not reach the server log).
 - When the world journal is off, `sequence` says why once, not on every run.

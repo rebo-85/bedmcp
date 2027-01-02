@@ -31,6 +31,8 @@ import { createDebugger } from './debugger.mjs';
 import { limitCall, progress } from './limit.mjs';
 import { betaApis, withBetaApis } from './leveldat.mjs';
 import { expectedError, tidyLog } from './serverlog.mjs';
+import { blockTarget, hitReport } from './aim.mjs';
+import { datedSnapshots, savedAt } from './snapshots.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const expandEnv = (s) => (typeof s === 'string' ? s.replace(/%([^%]+)%/g, (_, k) => process.env[k] ?? `%${k}%`) : s);
@@ -868,6 +870,16 @@ async function readBlocks({ from, to, type, dimension } = {}) {
   const row = readLog(s.dir).slice(start).map((l) => l.line.split(`bedmcp-blocks ${nonce} `)[1]).find(Boolean);
   return row ?? `no answer. ${sent}\nThe inspect pack may be old or not loaded: restart the server (server_restart).`;
 }
+// What this session's player has under the crosshair, through the inspect pack; null without an answer.
+async function viewHit() {
+  const s = await srv();
+  const nonce = `n${Date.now()}`;
+  const from = readLog(s.dir).length;
+  await serverCommand(`execute as ${await target()} at @s run scriptevent bedmcp:view ${nonce}`, { waitMs: 1500 });
+  await sleep(500);
+  const row = readLog(s.dir).slice(from).map((l) => l.line.split(`bedmcp-view ${nonce} `)[1]).find(Boolean);
+  try { return row ? JSON.parse(row) : null; } catch { return null; }
+}
 const pidAlive = async (pid) => (await run('tasklist', ['/FI', `PID eq ${pid}`, '/NH'])).stdout.includes(String(pid));
 
 // Only ever the "stop" command: killing BDS mid-write corrupts the LevelDB world. (BeDD.exe
@@ -1025,7 +1037,15 @@ async function screenshotContent(opts = {}) {
   return { type: 'image', data: shot.data, mimeType: shot.format === 'png' ? 'image/png' : 'image/jpeg' };
 }
 
-async function worldState() { return call('world'); }
+// Be.D.D. reports the eye 0.1 too high on x, y and z (compared with the server's querytarget on
+// 2027-01-02 at several places and rotations), which would throw every aim off.
+const EYE_SKEW = 0.1;
+async function worldState() {
+  const w = await call('world');
+  const e = w?.player?.eye;
+  if (e) w.player.eye = { x: e.x - EYE_SKEW, y: e.y - EYE_SKEW, z: e.z - EYE_SKEW };
+  return w;
+}
 
 // Be.D.D.'s slot op sometimes times out ("did not select the slot") although the number key works
 // (seen 2026-11-26 while recording): fall back to the key and check the selected slot.
@@ -1605,19 +1625,19 @@ reg('world_snapshot', 'Save a named copy of this session\'s server world, to put
     if (!isWorld(dst)) throw new Error(`this server has no world yet (${dst}): start it once`);
     const to = join(root, name);
     if (existsSync(to)) {
-      if (!overwrite) throw new Error(`the snapshot ${name} exists: pass overwrite=true to replace it`);
+      if (!overwrite) throw new Error(`the snapshot ${name} exists (saved ${savedAt(root, name)}): pass overwrite=true to replace it`);
       safeRm(to);
     }
     mkdirSync(root, { recursive: true });
     cpSync(dst, to, { recursive: true });
-    return text({ saved: name, from: dst, snapshots: snapshotList(root) });
+    return text({ saved: name, from: dst, snapshots: datedSnapshots(root, snapshotList(root)) });
   });
 });
-reg('world_restore', 'Put a snapshot from world_snapshot back as this session\'s server world; the replaced world is backed up first. Without a name, lists the snapshots. The server must be stopped.', {
+reg('world_restore', 'Put a snapshot from world_snapshot back as this session\'s server world; the replaced world is backed up first. Without a name, lists the snapshots, newest first, with the time each was saved. The server must be stopped.', {
   name: snapshotName.optional(),
 }, async ({ name }) => {
   const { s, dst, root } = await stoppedWorld();
-  if (!name) return text({ snapshots: snapshotList(root) });
+  if (!name) return text({ snapshots: datedSnapshots(root, snapshotList(root)) });
   return withLock(`server-${s.name}`, async () => {
     const from = join(root, name);
     if (!isWorld(from)) throw new Error(`no snapshot ${name}; there are: ${snapshotList(root).join(', ') || 'none'}`);
@@ -1625,7 +1645,7 @@ reg('world_restore', 'Put a snapshot from world_snapshot back as this session\'s
     if (existsSync(dst)) safeRm(dst);
     cpSync(from, dst, { recursive: true });
     const warning = cfg.server.freshWorldOnStart !== false ? 'server.freshWorldOnStart is on: the next server_start copies the project\'s world over this one' : null;
-    return text({ restored: name, backup, warning });
+    return text({ restored: name, saved: savedAt(root, name), backup, warning });
   });
 });
 
@@ -2082,7 +2102,7 @@ reg('teleport', 'Teleport this session\'s player (server tp). Optional facing vi
   const rot = yaw !== undefined ? ` ${yaw} ${pitch ?? 0}` : '';
   return text(await serverCommand(`tp ${await target(player)} ${x} ${y} ${zz}${rot}`));
 });
-reg('interact_block', 'Use a block like a player would (right click): teleport next to it on the chosen side, aim at its centre and press "use". Opens stations, chests, shops; then ui_read shows the screen it opened.', {
+reg('interact_block', 'Use a block like a player would (right click): teleport next to it on the chosen side, aim at its centre from where the player lands and press "use". The first line says which block the crosshair was on, MISSED when it was not this one. Opens stations, chests, shops; then ui_read shows the screen it opened.', {
   x: num, y: num, z: num,
   side: z.enum(['north', 'south', 'east', 'west']).optional().describe('which side to stand on (default south = +z)'),
   distance: num.optional().describe('blocks from the block centre (default 2)'),
@@ -2091,18 +2111,23 @@ reg('interact_block', 'Use a block like a player would (right click): teleport n
   const dir = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] }[side];
   const c = { x: Math.floor(x) + 0.5, y: Math.floor(y) + 0.5, z: Math.floor(zz) + 0.5 };
   const feet = { x: c.x + dir[0] * distance, y: Math.floor(y), z: c.z + dir[1] * distance };
-  const eye = { x: feet.x, y: feet.y + 1.62, z: feet.z };
-  const d = { x: c.x - eye.x, y: c.y - eye.y, z: c.z - eye.z };
-  const yaw = (Math.atan2(-d.x, d.z) * 180) / Math.PI;
-  const pitch = (-Math.atan2(d.y, Math.hypot(d.x, d.z)) * 180) / Math.PI;
-  const tp = await serverCommand(`tp ${await target()} ${feet.x} ${feet.y} ${feet.z} ${yaw.toFixed(1)} ${pitch.toFixed(1)}`, { waitMs: 1500 });
+  const planned = aim({ x: feet.x, y: feet.y + EYE, z: feet.z }, c);
+  const tp = await serverCommand(`tp ${await target()} ${feet.x} ${feet.y} ${feet.z} ${planned.yaw.toFixed(1)} ${planned.pitch.toFixed(1)}`, { waitMs: 1500 });
   await sleep(300);
+  // A block above the ground leaves the player in the air: aim from where they land.
+  const eye = await settledEye();
+  const { yaw, pitch } = aim(eye, c);
   await call('look', { yaw, pitch });
+  await sleep(200);
+  // Asked before the click, which may break or replace the block.
+  const hit = hitReport([c.x, c.y, c.z], await viewHit());
+  const drop = feet.y - (eye.y - EYE);
+  const fell = drop > 0.5 ? `\nthe player dropped ${drop.toFixed(1)} blocks after the teleport (nothing to stand on at y ${feet.y})` : '';
   const b = await clickButton(button).catch((e) => ({ error: e.message }));
   await sleep(1200);
   let view = '';
   try { view = (await call('ui', { timeoutMs: 2000 })).view; } catch (e) { view = e.message; }
-  return text(`${tp}\nlooked at ${c.x} ${c.y} ${c.z} (yaw ${yaw.toFixed(1)}, pitch ${pitch.toFixed(1)})\n${button}: ${JSON.stringify(b.block ?? b.error ?? b.held)}\n\n${view}`);
+  return text(`${hit}${fell}\n${tp}\nlooked at ${c.x} ${c.y} ${c.z} (yaw ${yaw.toFixed(1)}, pitch ${pitch.toFixed(1)})\n${button}: ${JSON.stringify(b.block ?? b.error ?? b.held)}\n\n${view}`);
 });
 // Turns at once, or along a smooth path when durationMs or points are given, optionally walking and
 // holding a button meanwhile.
@@ -2474,7 +2499,20 @@ async function locateByCommand(t) {
   const at = { x: p.x, y: isPlayer ? p.y - EYE : p.y, z: p.z };
   return { at, eye: { ...at, y: at.y + (isPlayer ? EYE : 1) }, who: { type: isType ? t : isPlayer ? 'minecraft:player' : undefined, id: String(hit.uniqueId), name: isType || isId ? undefined : t } };
 }
+// The eye once the player has stopped falling (or after 3 s).
+async function settledEye() {
+  let last = (await myEye()).eye;
+  for (let i = 0; i < 20; i++) {
+    await sleep(150);
+    const { eye } = await myEye();
+    if (Math.abs(eye.y - last.y) < 0.01) return eye;
+    last = eye;
+  }
+  return last;
+}
 async function locate(t) {
+  const block = blockTarget(t);
+  if (block) return block;
   if (Array.isArray(t) || (t && typeof t === 'object')) {
     const v = toVec(t);
     if (![v.x, v.y, v.z].every(Number.isFinite)) throw new Error(`${JSON.stringify(t)} is not a target: give [x, y, z], a player or bot name, an entity id or a type. In a sequence step the target is the value itself: {"walk_to": target, "within": n}, not {"walk_to": {"target": ..., "within": n}}.`);
@@ -2709,7 +2747,7 @@ async function checkedStep(st) {
   }
   return { out, ok };
 }
-reg('sequence', 'Run several steps in a row on this session\'s client, in one call: e.g. walk to A, look at a mob, attack 3 times, wait, screenshot, walk to B, read a form. Steps (one key each): walk_to (target, with optional within/sprint/timeoutSec), look_at (target, with optional durationMs to turn smoothly), look {yaw,pitch} or the look tool\'s smooth form ({yaw,pitch,durationMs} or {points:[...]}, with move and hold to walk or mine while turning), attack (count, with target; or {target,count}), use (true or {target}), wait (seconds), screenshot ("label"), ui_read, ui_click (ref), key, command (server command), chat (client chat line), bot ({op, ...} as the bot tool), hotbar (slot), jump, move {x,z,ms}, tps, game_action ("drop", "dropAll", "inventory", "perspective", "pause" or "swing"), repeat ({steps, until, times, timeoutSec}: runs steps again and again until the server command "until" succeeds, or {command, expect} matches, checked after each pass; times 20 by default, most 100; timeoutSec 120, most 180; e.g. {repeat: {steps: [{command: "tp @a @e[type=cow,c=1]"}, {wait: 5}], until: {command: "testfor @e[type=cow]", expect: {count: 0}}}}). look_at [x,y,z] aims half a block above the point. Targets: [x,y,z], a player/bot name, an entity id or a type ("minecraft:zombie"). While it runs, the world journal records what happens: each step returns its events (hurt, die, spawn, pickup ...), and the end lists TPS, server errors and, with record, a video file. Stops at the first failing step unless continueOnError. A step fails on an error, not on a command that found nothing: add expect to a step to check its output, a regex ("Found Cow") or {match, not, count, min, max}, e.g. {command: "testfor @e[type=cow]", expect: {count: 1}}.', {
+reg('sequence', 'Run several steps in a row on this session\'s client, in one call: e.g. walk to A, look at a mob, attack 3 times, wait, screenshot, walk to B, read a form. Steps (one key each): walk_to (target, with optional within/sprint/timeoutSec), look_at (target, with optional durationMs to turn smoothly), look {yaw,pitch} or the look tool\'s smooth form ({yaw,pitch,durationMs} or {points:[...]}, with move and hold to walk or mine while turning), attack (count, with target; or {target,count}), use (true or {target}), wait (seconds), screenshot ("label"), ui_read, ui_click (ref), key, command (server command), chat (client chat line), bot ({op, ...} as the bot tool), hotbar (slot), jump, move {x,z,ms}, tps, game_action ("drop", "dropAll", "inventory", "perspective", "pause" or "swing"), repeat ({steps, until, times, timeoutSec}: runs steps again and again until the server command "until" succeeds, or {command, expect} matches, checked after each pass; times 20 by default, most 100; timeoutSec 120, most 180; e.g. {repeat: {steps: [{command: "tp @a @e[type=cow,c=1]"}, {wait: 5}], until: {command: "testfor @e[type=cow]", expect: {count: 0}}}}). look_at [x,y,z] aims half a block above the point, which for whole numbers is a block\'s corner: to aim at a block, use {block:[x,y,z]} (its centre). Targets: [x,y,z], {block:[x,y,z]}, a player/bot name, an entity id or a type ("minecraft:zombie"). While it runs, the world journal records what happens: each step returns its events (hurt, die, spawn, pickup ...), and the end lists TPS, server errors and, with record, a video file. Stops at the first failing step unless continueOnError. A step fails on an error, not on a command that found nothing: add expect to a step to check its output, a regex ("Found Cow") or {match, not, count, min, max}, e.g. {command: "testfor @e[type=cow]", expect: {count: 1}}.', {
   steps: z.array(z.record(z.any())).min(1).max(100),
   record: z.union([z.boolean(), z.enum(['mp4', 'gif'])]).optional().describe('record the whole sequence as a video (true = mp4)'),
   name: z.string().optional().describe('a short name (video file)'),

@@ -1,6 +1,6 @@
 // What server_logs shows of the server's console. bedmcp's own answers travel as log lines (blocks,
 // entity details, bot replies): they are long and bury the project's lines.
-const OWN_REPLY = /\[Scripting\] (?:bedmcp-(?:blocks|inspect) \w+ |BEDMCPBOT#(?!load )\w+ )/;
+const OWN_REPLY = /\[Scripting\] (?:bedmcp-(?:blocks|inspect|view) \w+ |BEDMCPBOT#(?!load )\w+ )/;
 
 // The bot pack cannot load in a world without Beta APIs. That is expected, not a server error:
 // botPackError says it where the bots are needed.
