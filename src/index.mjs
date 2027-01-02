@@ -26,6 +26,7 @@ import { inputCall, stopInput } from './input.mjs';
 import { installSkinMod, writeSkin } from './skin.mjs';
 import { cameraPath, followPath, mouseSteps } from './camera.mjs';
 import { sequenceReport, checkExpect } from './sequence-report.mjs';
+import { repeatSteps } from './repeat.mjs';
 import { createDebugger } from './debugger.mjs';
 import { limitCall, progress } from './limit.mjs';
 import { betaApis, withBetaApis } from './leveldat.mjs';
@@ -1531,7 +1532,7 @@ reg('server_restart', 'Stop and start this session\'s server, optionally buildin
   const b = build ? await runBuild() : null;
   return text({ build: b, variant: variantNote(), ...(await serverStart()) });
 });
-reg('server_command', 'Run a command on this session\'s server (as the server, full permissions) and return its output. Use "execute as <player> at @s run ..." to act as the player. Examples: "tp Steve 0 80 0", "querytarget @e[type=zombie,r=20]" (JSON with positions), "scriptevent ns:id msg", "reload" (scripts and functions).', { command: z.string(), waitMs: num.optional().describe('max ms to wait (default 2000)'), scriptLogs: z.boolean().optional().describe('also return [Scripting] log lines printed meanwhile'), chat: z.boolean().optional().describe('also return the chat lines this session\'s client got meanwhile, e.g. a script\'s sendMessage (opens the chat before and after; needs the client in the world with no screen open)') }, async ({ command, waitMs, scriptLogs, chat }) => text(await (chat ? commandWithChat : serverCommand)(command, { waitMs, scriptLogs })));
+reg('server_command', 'Run a command on this session\'s server (as the server, full permissions) and return its output. Use "execute as <player> at @s run ..." to act as the player. Examples: "tp Steve 0 80 0", "querytarget @e[type=zombie,r=20]" (JSON with positions), "scriptevent ns:id msg", "reload" (scripts and functions). "tp ... facing x y z" aims from the player\'s feet, not the eyes, so the camera pitch is off (a block just below eye height reads as above): to look at something, tp without facing, then use the sequence step look_at.', { command: z.string(), waitMs: num.optional().describe('max ms to wait (default 2000)'), scriptLogs: z.boolean().optional().describe('also return [Scripting] log lines printed meanwhile'), chat: z.boolean().optional().describe('also return the chat lines this session\'s client got meanwhile, e.g. a script\'s sendMessage (opens the chat before and after; needs the client in the world with no screen open)') }, async ({ command, waitMs, scriptLogs, chat }) => text(await (chat ? commandWithChat : serverCommand)(command, { waitMs, scriptLogs })));
 reg('server_logs', 'Read this session\'s server log (logs/console.log: the whole console, script logs included; it starts anew at every server start). Last N lines, optional regex filter, or only lines after a seq number (line number). bedmcp\'s own long answers (blocks, entity details, bot replies) are left out.', { lines: num.optional(), filter: z.string().optional(), sinceSeq: num.optional(), raw: z.boolean().optional().describe('show every line, bedmcp\'s own answers too') }, async ({ lines = 80, filter, sinceSeq, raw }) => {
   const s = await srv();
   let l = readLog(s.dir);
@@ -2657,7 +2658,7 @@ reg('profiler', 'Script CPU profiler of this session\'s test server ("script pro
 let seqCloseScreens = false;
 // Why the journal is off, as last reported: said once, not on every sequence.
 let journalTold = '';
-const STEP_KEYS = ['walk_to', 'look_at', 'look', 'attack', 'use', 'wait', 'screenshot', 'ui_read', 'ui_click', 'key', 'command', 'chat', 'bot', 'hotbar', 'jump', 'move', 'tps', 'events', 'close_screen', 'chat_read', 'blocks', 'game_action'];
+const STEP_KEYS = ['walk_to', 'look_at', 'look', 'attack', 'use', 'wait', 'screenshot', 'ui_read', 'ui_click', 'key', 'command', 'chat', 'bot', 'hotbar', 'jump', 'move', 'tps', 'events', 'close_screen', 'chat_read', 'blocks', 'game_action', 'repeat'];
 async function runStep(st) {
   const key = STEP_KEYS.find((k) => st[k] !== undefined);
   if (!key) throw new Error(`a step needs one of: ${STEP_KEYS.join(', ')}`);
@@ -2693,9 +2694,22 @@ async function runStep(st) {
     case 'blocks': return { output: await readBlocks(v) };
     case 'tps': return botCall({ op: 'tps', seconds: typeof v === 'number' ? v : 5 }, 6000);
     case 'events': return { events: (await eventsRead({ filter: typeof v === 'string' ? v : undefined })).events.length };
+    case 'repeat': return repeatSteps(v, { step: checkedStep, command: (c) => serverCommand(c, { waitMs: 1500 }), progress });
   }
 }
-reg('sequence', 'Run several steps in a row on this session\'s client, in one call: e.g. walk to A, look at a mob, attack 3 times, wait, screenshot, walk to B, read a form. Steps (one key each): walk_to (target, with optional within/sprint/timeoutSec), look_at (target, with optional durationMs to turn smoothly), look {yaw,pitch} or the look tool\'s smooth form ({yaw,pitch,durationMs} or {points:[...]}, with move and hold to walk or mine while turning), attack (count, with target; or {target,count}), use (true or {target}), wait (seconds), screenshot ("label"), ui_read, ui_click (ref), key, command (server command), chat (client chat line), bot ({op, ...} as the bot tool), hotbar (slot), jump, move {x,z,ms}, tps, game_action ("drop", "dropAll", "inventory", "perspective", "pause" or "swing"). Targets: [x,y,z], a player/bot name, an entity id or a type ("minecraft:zombie"). While it runs, the world journal records what happens: each step returns its events (hurt, die, spawn, pickup ...), and the end lists TPS, server errors and, with record, a video file. Stops at the first failing step unless continueOnError. A step fails on an error, not on a command that found nothing: add expect to a step to check its output, a regex ("Found Cow") or {match, not, count, min, max}, e.g. {command: "testfor @e[type=cow]", expect: {count: 1}}.', {
+// One step with its checks: walk_to must get there, and `expect` must match.
+async function checkedStep(st) {
+  let out, ok = true;
+  try { out = await runStep(st); } catch (e) { ok = false; out = { error: e.message }; }
+  if (out?.arrived === false) ok = false; // walk_to did not get there
+  if (ok && st.expect !== undefined) {
+    let why;
+    try { why = checkExpect(st.expect, out); } catch (e) { why = e.message; }
+    if (why) { ok = false; out = { ...out, error: why }; }
+  }
+  return { out, ok };
+}
+reg('sequence', 'Run several steps in a row on this session\'s client, in one call: e.g. walk to A, look at a mob, attack 3 times, wait, screenshot, walk to B, read a form. Steps (one key each): walk_to (target, with optional within/sprint/timeoutSec), look_at (target, with optional durationMs to turn smoothly), look {yaw,pitch} or the look tool\'s smooth form ({yaw,pitch,durationMs} or {points:[...]}, with move and hold to walk or mine while turning), attack (count, with target; or {target,count}), use (true or {target}), wait (seconds), screenshot ("label"), ui_read, ui_click (ref), key, command (server command), chat (client chat line), bot ({op, ...} as the bot tool), hotbar (slot), jump, move {x,z,ms}, tps, game_action ("drop", "dropAll", "inventory", "perspective", "pause" or "swing"), repeat ({steps, until, times, timeoutSec}: runs steps again and again until the server command "until" succeeds, or {command, expect} matches, checked after each pass; times 20 by default, most 100; timeoutSec 120, most 180; e.g. {repeat: {steps: [{command: "tp @a @e[type=cow,c=1]"}, {wait: 5}], until: {command: "testfor @e[type=cow]", expect: {count: 0}}}}). look_at [x,y,z] aims half a block above the point. Targets: [x,y,z], a player/bot name, an entity id or a type ("minecraft:zombie"). While it runs, the world journal records what happens: each step returns its events (hurt, die, spawn, pickup ...), and the end lists TPS, server errors and, with record, a video file. Stops at the first failing step unless continueOnError. A step fails on an error, not on a command that found nothing: add expect to a step to check its output, a regex ("Found Cow") or {match, not, count, min, max}, e.g. {command: "testfor @e[type=cow]", expect: {count: 1}}.', {
   steps: z.array(z.record(z.any())).min(1).max(100),
   record: z.union([z.boolean(), z.enum(['mp4', 'gif'])]).optional().describe('record the whole sequence as a video (true = mp4)'),
   name: z.string().optional().describe('a short name (video file)'),
@@ -2724,14 +2738,7 @@ reg('sequence', 'Run several steps in a row on this session\'s client, in one ca
   const t0 = Date.now();
   for (let i = 0; i < a.steps.length; i++) {
     const st = a.steps[i], ts = Date.now();
-    let out, ok = true;
-    try { out = await runStep(st); } catch (e) { ok = false; out = { error: e.message }; }
-    if (out?.arrived === false) ok = false; // walk_to did not get there
-    if (ok && st.expect !== undefined) {
-      let why;
-      try { why = checkExpect(st.expect, out); } catch (e) { why = e.message; }
-      if (why) { ok = false; out = { ...out, error: why }; }
-    }
+    let { out, ok } = await checkedStep(st);
     if (st.screenshot !== undefined && ok) { try { shots.push({ label: typeof st.screenshot === 'string' ? st.screenshot : `step ${i + 1}`, img: await screenshotContent({ maxWidth: 960 }) }); } catch (e) { out = { error: e.message }; } }
     const row = { step: i + 1, do: st, ok, ms: Date.now() - ts, result: out };
     if (journalOk) {

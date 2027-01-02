@@ -32,7 +32,8 @@ export function sequenceReport({ summary, results }, keys, { eventsPerStep } = {
   if (summary.serverErrors !== 'none') lines.push('server errors:', ...summary.serverErrors.map((e) => `  ${e}`));
   for (const row of results) {
     const key = keys.find((k) => row.do[k] !== undefined) ?? '?';
-    const arg = row.do[key] === true ? '' : ` ${typeof row.do[key] === 'string' ? row.do[key] : json(row.do[key])}`;
+    const shown = row.do[key] === true ? '' : ` ${typeof row.do[key] === 'string' ? row.do[key] : json(row.do[key])}`;
+    const arg = key === 'repeat' ? cap(shown, 200) : shown;
     const out = outcome(key, row.result);
     let line = `${row.step} ${row.ok ? (row.noEffect ? 'NOOP' : 'ok') : 'FAIL'} ${key}${arg}${out ? ` -> ${out}` : ''}`;
     const counts = Object.entries(row.events?.counts ?? {}).filter(([k]) => k !== 'perf' && k !== 'pos');
